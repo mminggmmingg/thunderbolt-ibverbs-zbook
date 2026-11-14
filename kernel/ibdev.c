@@ -95,6 +95,17 @@ const char *tbv_ibdev_roce_netdev_name(void)
 	return roce_netdev;
 }
 
+/*
+ * 2026-11-14: native framed SEND/WRITE 를 보낼 때 프레임마다 kmalloc 버퍼에 MR 을 복사하고(1),
+ * TX 스케줄러가 그것을 DMA 스테이징 버퍼에 다시 복사하던(2) 것을, 스테이징 때 MR 에서 바로 한 번만 복사하게 한다.
+ * 프레임마다 kmalloc/kfree(4 KiB) 한 쌍과 memcpy 4 KiB 하나가 빠진다. 보낼 때마다 읽으므로 바로 바뀐다.
+ * N = 이전 동작(보낼 때 복사).
+ */
+static bool tx_stage_copy = true;
+module_param(tx_stage_copy, bool, 0644);
+MODULE_PARM_DESC(tx_stage_copy,
+		 "native framed SEND/WRITE: copy the payload from the MR straight into the TX DMA staging buffer when the frame is scheduled (one copy) instead of into a kmalloc buffer at post time (two copies). Default Y; read per post.");
+
 static uint zcopy_min_bytes;
 module_param(zcopy_min_bytes, uint, 0644);
 MODULE_PARM_DESC(zcopy_min_bytes,
@@ -4201,6 +4212,22 @@ static int tbv_copy_send_range(const struct tbv_send_segment *segs, int nsegs,
 	return -EFAULT;
 }
 
+/*
+ * tbv_path_tx_stage_fn: TX 스케줄러가 스테이징 버퍼를 잡았을 때 MR 의 offset 부터 len 바이트를 dst 로 복사한다.
+ * 프레임마다 send ctx 참조가 하나씩 잡혀 있어(보낸 뒤 tbv_send_tx_done 에서 놓음) ctx·segs·MR 은 살아 있다.
+ * tbv_copy_send_range 는 kmap_local_page/sg 복사라 잠들지 않는다.
+ */
+static int tbv_send_stage_payload(void *data, u32 offset, void *dst, u32 len)
+{
+	struct tbv_send_ctx *ctx = data;
+	int ret;
+
+	ret = tbv_copy_send_range(ctx->segs, ctx->nsegs, offset, dst, len);
+	if (ret)
+		atomic64_inc(&ctx->tqp->owner->data_wr_copy_error);
+	return ret;
+}
+
 static void tbv_apple_send_tx_done(void *ctx, int status)
 {
 	struct tbv_send_ctx *send = ctx;
@@ -4631,8 +4658,10 @@ static int tbv_native_send_ctx_post_frames(struct tbv_send_ctx *ctx,
 	bool raw_zcopy_allowed = false;
 	bool zcopy_safe = false;
 	bool sent_any = false;
+	bool stage_copy = READ_ONCE(tx_stage_copy);
 	int ret = 0;
 
+	BUILD_BUG_ON(TBV_NATIVE_DATA_HDR_SIZE > TBV_PATH_STAGE_HDR_MAX);
 	for (list_idx = 0; list_idx < ARRAY_SIZE(frame_lists); list_idx++) {
 		INIT_LIST_HEAD(&frame_lists[list_idx]);
 		INIT_LIST_HEAD(&packet_lists[list_idx]);
@@ -4798,6 +4827,39 @@ out_unlock_paths:
 		u32 packet_len = TBV_NATIVE_DATA_HDR_SIZE + payload_len;
 		struct tbv_path_owned_frame *owned;
 		u8 *frame;
+
+		if (stage_copy && payload_len) {
+			/* 머리만 지금 만들고 본문은 스테이징 때 MR 에서 바로 복사(tbv_send_stage_payload). */
+			owned = kzalloc(sizeof(*owned), GFP_KERNEL);
+			if (!owned) {
+				ret = -ENOMEM;
+				goto err_release_paths;
+			}
+			tbv_send_ctx_build_native_header(ctx, offset, payload_len,
+							 last, &hdr);
+			ret = tbv_native_data_build_header(owned->stage_hdr,
+							   sizeof(owned->stage_hdr),
+							   &hdr);
+			if (ret < 0) {
+				kfree(owned);
+				goto err_release_paths;
+			}
+			ret = 0;
+			INIT_LIST_HEAD(&owned->node);
+			owned->len = packet_len;
+			owned->sof = TBV_DATA_PDF_FRAME_START;
+			owned->eof = TBV_DATA_PDF_FRAME_END;
+			owned->stage = tbv_send_stage_payload;
+			owned->stage_ctx = ctx;
+			owned->stage_cookie = offset;
+			owned->stage_hdr_len = TBV_NATIVE_DATA_HDR_SIZE;
+			list_add_tail(&owned->node, &frame_lists[path_idx]);
+			frame_counts[path_idx]++;
+
+			offset += payload_len;
+			frag_idx++;
+			continue;
+		}
 
 		frame = kmalloc(packet_len, GFP_KERNEL);
 		if (!frame) {

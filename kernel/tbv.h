@@ -152,12 +152,26 @@ struct tbv_path_config {
 	bool e2e;
 };
 
+/*
+ * 스테이징 때 채우는 프레임(2026-11-14): data 없이 보내고, TX 스케줄러가 DMA 스테이징 버퍼(f->buf)를
+ * 잡은 뒤 stage_hdr 를 앞에 놓고 stage(stage_ctx, stage_cookie, dst, len) 로 나머지를 채운다.
+ * 보낼 때 kmalloc 버퍼에 한 번, 스테이징 버퍼에 또 한 번 복사하던 것을 MR → 스테이징 한 번으로 줄인다.
+ * stage 는 프로세스 문맥(보내는 쪽 시스템 호출 또는 TX 완료 작업)에서 잠들지 않고 돌아야 한다.
+ */
+#define TBV_PATH_STAGE_HDR_MAX	64
+typedef int (*tbv_path_tx_stage_fn)(void *ctx, u32 cookie, void *dst, u32 len);
+
 struct tbv_path_owned_frame {
 	struct list_head node;
 	void *data;
 	u32 len;
 	u8 sof;
 	u8 eof;
+	tbv_path_tx_stage_fn stage;
+	void *stage_ctx;
+	u32 stage_cookie;
+	u8 stage_hdr_len;
+	u8 stage_hdr[TBV_PATH_STAGE_HDR_MAX];
 };
 
 struct tbv_path {

@@ -174,6 +174,11 @@ struct tbv_tx_packet {
 	bool raw_stream_start;
 	bool raw_stream_end;
 	bool raw_stream_counted;
+	/* stage != NULL: buf 없음, 머리(stage_hdr_len 바이트)는 control_buf 에, 나머지는 스테이징 때 stage() 로 */
+	tbv_path_tx_stage_fn stage;
+	void *stage_ctx;
+	u32 stage_cookie;
+	u8 stage_hdr_len;
 	u8 control_buf[TBV_CONTROL_FRAME_SIZE];
 };
 
@@ -1640,6 +1645,8 @@ static struct tbv_tx_packet *tbv_path_alloc_pooled_data_packet(
 	packet->raw_stream_end = false;
 	packet->raw_stream_counted = false;
 	packet->start_credit_group_frames = 0;
+	packet->stage = NULL;
+	packet->stage_ctx = NULL;
 	return packet;
 }
 
@@ -2103,7 +2110,35 @@ static void tbv_path_schedule_tx(struct tbv_path *path)
 			return;
 		}
 
-		memcpy(f->buf, packet->buf, packet->len);
+		if (packet->stage) {
+			/* 머리는 control_buf 에서, 나머지는 보낸 쪽 MR 에서 스테이징 버퍼로 바로(복사 한 번). */
+			memcpy(f->buf, packet->control_buf, packet->stage_hdr_len);
+			ret = packet->stage(packet->stage_ctx, packet->stage_cookie,
+					    f->buf + packet->stage_hdr_len,
+					    packet->len - packet->stage_hdr_len);
+			if (ret) {
+				if (state)
+					atomic64_inc(&state->data_tx_errors);
+				spin_lock_irqsave(&path->tx_lock, flags);
+				list_add_tail(&f->free_node, &path->tx_free);
+				path->tx_raw_stream_active = old_raw_stream_active;
+				path->tx_raw_stream_owner = old_raw_stream_owner;
+				path->tx_raw_stream_end_seen = old_raw_stream_end_seen;
+				path->tx_raw_stream_inflight = old_raw_stream_inflight;
+				packet->raw_stream_counted = false;
+				if (charged_data_credit &&
+				    path->tx_remote_data_credits <
+					    path->tx_remote_data_credit_max)
+					path->tx_remote_data_credits++;
+				spin_unlock_irqrestore(&path->tx_lock, flags);
+				atomic_dec(&path->tx_inflight);
+				/* 이 프레임만 실패로 끝내고(보낸 쪽 WR 이 오류 완료) 다음 패킷을 계속 본다. */
+				tbv_path_tx_packet_release(packet, ret);
+				continue;
+			}
+		} else {
+			memcpy(f->buf, packet->buf, packet->len);
+		}
 		f->packet = packet;
 		f->done = packet->done;
 		f->done_ctx = packet->done_ctx;
@@ -2395,6 +2430,7 @@ int tbv_path_prepare_owned_list(struct tbv_path *path,
 	u32 packet_count = 0;
 	int ret;
 
+	BUILD_BUG_ON(TBV_PATH_STAGE_HDR_MAX > TBV_CONTROL_FRAME_SIZE);
 	if (!path || !frames || !packets || !packet_count_out)
 		return -EINVAL;
 	*packet_count_out = 0;
@@ -2408,8 +2444,12 @@ int tbv_path_prepare_owned_list(struct tbv_path *path,
 					 node);
 		list_del_init(&owned->node);
 
-		if (!owned->data || !owned->len ||
-		    owned->len > TBV_DATA_FRAME_SIZE) {
+		if ((!owned->data && !owned->stage) ||
+		    (owned->data && owned->stage) || !owned->len ||
+		    owned->len > TBV_DATA_FRAME_SIZE ||
+		    (owned->stage &&
+		     (owned->stage_hdr_len > TBV_PATH_STAGE_HDR_MAX ||
+		      owned->stage_hdr_len >= owned->len))) {
 			kfree(owned->data);
 			kfree(owned);
 			ret = -EINVAL;
@@ -2426,6 +2466,14 @@ int tbv_path_prepare_owned_list(struct tbv_path *path,
 			goto err_release;
 		}
 		owned->data = NULL;
+		if (owned->stage) {
+			packet->stage = owned->stage;
+			packet->stage_ctx = owned->stage_ctx;
+			packet->stage_cookie = owned->stage_cookie;
+			packet->stage_hdr_len = owned->stage_hdr_len;
+			memcpy(packet->control_buf, owned->stage_hdr,
+			       owned->stage_hdr_len);
+		}
 		packet->sof = owned->sof;
 		packet->eof = owned->eof;
 		list_add_tail(&packet->node, &prepared);
