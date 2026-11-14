@@ -47,6 +47,18 @@ module_param(nhi_interrupt_throttle_ns, uint, 0644);
 MODULE_PARM_DESC(nhi_interrupt_throttle_ns,
 		 "NHI interrupt throttling interval for TBV data rings in ns; 0 disables ring throttling");
 
+/*
+ * 송신 완료 인터럽트 묶기(2026-11-14). 데이터 링은 묶기가 꺼져 있어 송신 프레임마다 완료 인터럽트가 온다
+ * (1케이블 11 Gb/s 에서 초당 33.6만 번, 시스템 events kworker 가 그때마다 깨어 ring_work 로 처리 — 송신 노드 CPU 34 %).
+ * 송신 완료는 스테이징 프레임을 돌려주고 다음 프레임을 올리는 일뿐이고 verbs 완료는 ACK(수신)로 나므로
+ * TX 링 벡터만 묶는다. NHI 의 throttling 은 인터럽트 사이 최소 간격이라 드문 송신(지연 시험·AR)은 바로 온다.
+ * 링을 시작할 때 적용(다음 path 시작 때부터). 0 = nhi_interrupt_throttle_ns 를 따른다(기본 0 = 묶지 않음).
+ */
+static uint tx_irq_throttle_ns;
+module_param(tx_irq_throttle_ns, uint, 0644);
+MODULE_PARM_DESC(tx_irq_throttle_ns,
+		 "NHI interrupt throttling interval for the TBV TX data ring vector only, in ns (256 ns granularity). 0 = use nhi_interrupt_throttle_ns. Applied when a path starts.");
+
 static tbv_ring_throttling_fn tbv_ring_throttling;
 
 void tbv_path_init_optional_symbols(void)
@@ -233,21 +245,25 @@ static u32 tbv_path_tx_control_frame_reserve(const struct tbv_path *path)
 static int tbv_path_configure_ring_throttling(struct tbv_path *path)
 {
 	u32 interval = READ_ONCE(nhi_interrupt_throttle_ns);
+	u32 tx_interval = READ_ONCE(tx_irq_throttle_ns) ?: interval;
 	int ret;
 
 	if (!tbv_ring_throttling) {
-		if (interval)
-			pr_warn_once("nhi_interrupt_throttle_ns requires a kernel exporting tb_ring_throttling(); ignoring interval %u ns\n",
-				     interval);
+		if (interval || tx_interval)
+			pr_warn_once("nhi_interrupt_throttle_ns/tx_irq_throttle_ns require a kernel exporting tb_ring_throttling(); ignoring %u/%u ns\n",
+				     interval, tx_interval);
 		return 0;
 	}
 
-	ret = tbv_ring_throttling(path->tx_ring, interval);
+	ret = tbv_ring_throttling(path->tx_ring, tx_interval);
 	if (ret) {
 		pr_warn("TX ring throttling interval %u ns failed ret=%d\n",
-			interval, ret);
+			tx_interval, ret);
 		return ret;
 	}
+	if (tx_interval != interval)
+		pr_info("TX ring hop %d interrupt throttling %u ns (RX %u ns)\n",
+			path->tx_ring->hop, tx_interval, interval);
 
 	ret = tbv_ring_throttling(path->rx_ring, interval);
 	if (ret) {
