@@ -39,6 +39,19 @@ static const char tbv_apple_ad_key[TB_PROPERTY_KEY_SIZE + 1] = {
 
 static struct tbv_state *tbv_service_state;
 
+/*
+ * 둘째 이후 native 레인(lane >= 1)을 붙일 Thunderbolt 도메인(NHI)의 비트마스크(2026-11-14).
+ * 이 노트북의 USB4 NHI 는 데이터 링이 2쌍뿐이라, thunderbolt_net 이 IP 를 싣는 도메인에서 tbv 가 레인 2개를 잡으면
+ * thunderbolt_net 이 링을 못 받아 IP 가 끊긴다(10-29 lanes=2 실측: "thunderbolt0: failed to allocate Tx ring",
+ * 그 도메인 둘째 레일 HELLO 시간 초과). IP netdev 가 없는 도메인에만 레인을 늘리려고 쓴다.
+ * 예: 두 노드 모두 thunderbolt0 이 domain1 이면 lanes=2 extra_lane_domains=0x1. 기본 = 모든 도메인(이전 동작).
+ * 서비스가 붙을 때(probe) 읽는다. 두 노드가 같은 값을 써야 한다(한쪽만 레인을 붙이면 HELLO 가 맞지 않는다).
+ */
+static uint extra_lane_domains = ~0u;
+module_param(extra_lane_domains, uint, 0644);
+MODULE_PARM_DESC(extra_lane_domains,
+		 "Bitmask of Thunderbolt domains (NHIs) where native lanes >= 1 may bind; lane 0 always binds. Use it to keep the second ring pair free for thunderbolt_net on the domain that carries IP. Default all domains.");
+
 static const char * const tbv_native_protocol_keys[TBV_NATIVE_MAX_LANES] = {
 	TBV_NATIVE_PROTOCOL_KEY,
 	"tbverb1",
@@ -413,6 +426,13 @@ static int tbv_service_probe(struct tb_service *svc,
 	if (backend == TBV_BACKEND_NATIVE &&
 	    native_lane >= tbv_config_native_lane_count(tbv_service_state))
 		return -ENODEV;
+	if (backend == TBV_BACKEND_NATIVE && native_lane > 0 && xd && xd->tb &&
+	    xd->tb->index >= 0 && xd->tb->index < 32 &&
+	    !(READ_ONCE(extra_lane_domains) & BIT(xd->tb->index))) {
+		pr_info("native lane %u not bound on domain %d (extra_lane_domains=0x%x)\n",
+			native_lane, xd->tb->index, READ_ONCE(extra_lane_domains));
+		return -ENODEV;
+	}
 
 	binding = kzalloc(sizeof(*binding), GFP_KERNEL);
 	if (!binding)
