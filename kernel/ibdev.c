@@ -101,6 +101,17 @@ const char *tbv_ibdev_roce_netdev_name(void)
  * 프레임마다 kmalloc/kfree(4 KiB) 한 쌍과 memcpy 4 KiB 하나가 빠진다. 보낼 때마다 읽으므로 바로 바뀐다.
  * N = 이전 동작(보낼 때 복사).
  */
+/*
+ * 2026-11-14: RC WRITE(IMM 없음)도 같은 피어의 레인들(lanes=2 면 같은 케이블의 링 2개)에 프레임을 나눠 보낸다.
+ * 기본은 SEND 만 나눠 보낸다(native_fragment_striping). 수신 쪽은 순서가 바뀐 WRITE 조각을 이미 모았다가
+ * 순서대로 넣는다(tbv_rx_buffer_write_fragment_locked). WRITE_IMM 은 순서가 바뀐 조각을 버리므로 나누지 않고,
+ * dma-buf(GPU) MR 은 zero-copy 만 되므로 나누지 않는다. 레인이 하나면 효과 없음. 보낼 때마다 읽는다.
+ */
+static bool native_write_striping;
+module_param(native_write_striping, bool, 0644);
+MODULE_PARM_DESC(native_write_striping,
+		 "Stripe native RC WRITE (without immediate, host-memory MRs) frames over all data-ready lanes of the peer, like SEND with native_fragment_striping. Needs lanes >= 2 to matter. Default N; read per post.");
+
 static bool tx_stage_copy = true;
 module_param(tx_stage_copy, bool, 0644);
 MODULE_PARM_DESC(tx_stage_copy,
@@ -4694,6 +4705,14 @@ static int tbv_native_send_ctx_post_frames(struct tbv_send_ctx *ctx,
 				dmabuf_segs = true;
 				break;
 			}
+
+		/* RC WRITE(IMM 없음, host MR) 레인 나눠 보내기 — native_write_striping. zcopy 경로보다 먼저 정한다. */
+		if (!fragment_striping && !dmabuf_segs &&
+		    tqp->owner->native_fragment_striping &&
+		    READ_ONCE(native_write_striping) &&
+		    tbv_send_ctx_is_write(ctx) && !tbv_send_ctx_has_imm(ctx) &&
+		    !tbv_should_zcopy_payload(ctx->total_len))
+			fragment_striping = true;
 
 		/* dma-buf 는 CPU copy 불가 → zcopy 필수(zcopy_min_bytes 무관), WRITE 만. */
 		zcopy_requested = !fragment_striping && tbv_send_ctx_is_write(ctx) &&
