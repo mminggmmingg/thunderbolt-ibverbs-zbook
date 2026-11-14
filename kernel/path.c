@@ -4,9 +4,11 @@
 #include <linux/dma-mapping.h>
 #include <linux/jiffies.h>
 #include <linux/module.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/thunderbolt.h>
+#include <linux/timekeeping.h>
 
 #include "../proto/native_data.h"
 #include "tbv.h"
@@ -122,6 +124,20 @@ MODULE_PARM_DESC(rx_wq_poll,
 		 "RX 프레임 마무리: -1 auto(native 면 1, 기본), 0 기본 NHI 경로(events kworker), 1 CPU 별 높은 우선순위 작업 큐(system_highpri_wq), 2 이 모듈의 작업 큐(WQ_UNBOUND|WQ_HIGHPRI). 다음 path 시작 때 적용.");
 
 #define TBV_RX_WQ_BUDGET 256
+
+/*
+ * 받기 작업이 링을 다 비운 뒤 바로 인터럽트를 열지 않고 잠깐 더 보는 시간(2026-11-14).
+ * 데이터 링은 인터럽트 묶기가 꺼져 있어(nhi_interrupt_throttle_ns=0) 프레임마다 인터럽트가 온다
+ * (1018 실측: 수신 링 27.1 만 번/s, 4 KiB 프레임 28.0 만 개/s). rx_wq_poll 1/2 에서는 그때마다
+ * 인터럽트 가리기(MMIO 읽기+쓰기) → 작업자 깨우기 → 프레임 1개 → 인터럽트 열기(MMIO 읽기+쓰기)가 되풀이되어
+ * 연속 스트림에서 받기 작업이 코어 1개를 채우고(tbv_ibdev kworker 합 ≈100%) 케이블·방향당 ≈9.2 Gb/s 에 묶였다
+ * (llm-engine-for-libtbvcoll fixcost/rxwq-ab-1114). 마지막 프레임 뒤 이 시간 안에 다음 프레임이 끝나면
+ * 인터럽트를 가린 채 이어서 처리한다(NAPI 바쁜 폴링과 같은 꼴). 매 작업 시작 때 읽으므로 바로 바뀐다. 0 = 11-07 동작.
+ */
+static uint rx_wq_spin_ns = 10000;
+module_param(rx_wq_spin_ns, uint, 0644);
+MODULE_PARM_DESC(rx_wq_spin_ns,
+		 "rx_wq_poll 1/2 에서 링이 빈 뒤 인터럽트를 열기 전에 더 볼 시간(ns, 기본 10000). 0 = 바로 연다. 바로 적용.");
 
 struct tbv_data_frame {
 	struct ring_frame frame;
@@ -851,7 +867,10 @@ static void tbv_path_rx_wq_work(struct work_struct *work)
 					     rx_wq_work);
 	struct tb_ring *ring = READ_ONCE(path->rx_ring);
 	struct ring_frame *frame;
+	u32 spin_ns = READ_ONCE(rx_wq_spin_ns);
 	u64 completed = 0;
+	u64 spin_hits = 0;
+	u64 unmasks = 0;
 
 	if (!ring)
 		return;
@@ -872,7 +891,34 @@ static void tbv_path_rx_wq_work(struct work_struct *work)
 		}
 		if (READ_ONCE(path->rx_wq_stopping))
 			break;
+		/*
+		 * 링이 비었다. 이번 작업에서 프레임을 받았으면(스트림 중) 인터럽트를 열기 전에 spin_ns 동안 더 본다.
+		 * 가린 상태라면 그사이 끝난 프레임은 인터럽트를 올리지 않는다. 이미 연 뒤(아래 다시 보기에서 이어진 경우)에
+		 * 인터럽트가 와도 링을 다시 가리고 이 작업을 한 번 더 걸 뿐이라 프레임을 잃지 않는다.
+		 */
+		if (spin_ns && completed) {
+			u64 until = ktime_get_ns() + spin_ns;
+
+			frame = NULL;
+			while (!READ_ONCE(path->rx_wq_stopping) &&
+			       !need_resched()) {
+				frame = tb_ring_poll(ring);
+				if (frame || ktime_get_ns() >= until)
+					break;
+				cpu_relax();
+			}
+			if (frame) {
+				if (frame->callback)
+					frame->callback(ring, frame, false);
+				completed++;
+				spin_hits++;
+				continue;
+			}
+			if (READ_ONCE(path->rx_wq_stopping))
+				break;
+		}
 		tb_ring_poll_complete(ring);
+		unmasks++;
 		/*
 		 * 마지막 poll 과 인터럽트를 연 사이에 끝난 프레임은 인터럽트를 올리지 않을 수 있어 한 번 더 본다.
 		 * 연 뒤에 꺼내도 된다: 그사이 인터럽트가 오면 링을 다시 가리고 이 작업을 한 번 더 걸 뿐이다.
@@ -886,6 +932,10 @@ static void tbv_path_rx_wq_work(struct work_struct *work)
 	}
 	if (completed)
 		atomic64_add(completed, &path->rx_wq_completed);
+	if (spin_hits)
+		atomic64_add(spin_hits, &path->rx_wq_spin_hits);
+	if (unmasks)
+		atomic64_add(unmasks, &path->rx_wq_unmasks);
 }
 
 static int tbv_path_post_rx_frame(struct tbv_data_frame *f);

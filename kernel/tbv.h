@@ -213,6 +213,8 @@ struct tbv_path {
 	atomic64_t rx_supp_poll_completed;
 	atomic64_t rx_wq_calls;
 	atomic64_t rx_wq_completed;
+	atomic64_t rx_wq_spin_hits;
+	atomic64_t rx_wq_unmasks;
 	unsigned long rx_supp_poll_until;
 	u8 rx_raw_opcode;
 	u8 rx_raw_flags;

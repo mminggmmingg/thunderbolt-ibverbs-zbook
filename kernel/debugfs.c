@@ -476,10 +476,12 @@ static int tbv_debugfs_peers_show(struct seq_file *s, void *unused)
 				   atomic64_read(&rail->path.rx_supp_poll_calls),
 				   atomic64_read(&rail->path.rx_supp_poll_completed));
 			seq_printf(s,
-				   "    rx_wq enabled=%u calls=%lld completed=%lld\n",
+				   "    rx_wq enabled=%u calls=%lld completed=%lld spin_hits=%lld unmasks=%lld\n",
 				   rail->path.rx_wq_enabled,
 				   atomic64_read(&rail->path.rx_wq_calls),
-				   atomic64_read(&rail->path.rx_wq_completed));
+				   atomic64_read(&rail->path.rx_wq_completed),
+				   atomic64_read(&rail->path.rx_wq_spin_hits),
+				   atomic64_read(&rail->path.rx_wq_unmasks));
 		}
 	}
 	mutex_unlock(&state->lock);
