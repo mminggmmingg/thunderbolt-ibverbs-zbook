@@ -59,9 +59,13 @@ MODULE_PARM_DESC(eth_tx_max,
  * ETH header fields (opcode ETH; QP fields are unused by verbs here):
  * length = this frame's bytes, frag_offset = its offset in the packet,
  * imm_data = packet bytes, psn = packet sequence (same in all frames),
- * dest_qp = csum_start << 16 | csum_offset, src_qp = TBV_ETH_F_* flags.
+ * dest_qp = csum_start << 16 | csum_offset, src_qp = TBV_ETH_F_* flags,
+ * rkey = gso_size of a TSO packet (0 otherwise).
  */
 #define TBV_ETH_F_CSUM_PARTIAL	BIT(0)
+#define TBV_ETH_F_GSO_TCPV4	BIT(1)
+#define TBV_ETH_F_GSO_TCPV6	BIT(2)
+#define TBV_ETH_F_GSO_ECN	BIT(3)
 
 struct tbv_eth {
 	struct tbv_state *state;
@@ -86,6 +90,7 @@ struct tbv_eth_tx_meta {
 	u32 seq;
 	u32 csum;	/* dest_qp */
 	u32 flags;	/* src_qp */
+	u32 gso_size;	/* rkey */
 };
 
 static struct tbv_rail *tbv_eth_get_tx_rail(struct tbv_eth *eth)
@@ -133,6 +138,7 @@ static void tbv_eth_build_hdr(void *hdr_ctx, u32 offset, u32 len, bool last,
 		.dest_qp = m->csum,
 		.src_qp = m->flags,
 		.psn = m->seq,
+		.rkey = m->gso_size,
 		.length = len,
 		.imm_data = m->total,
 		.frag_offset = offset,
@@ -203,6 +209,24 @@ static netdev_tx_t tbv_eth_xmit(struct sk_buff *skb, struct net_device *dev)
 			goto drop;
 		m.csum = (u32)start << 16 | skb->csum_offset;
 		m.flags |= TBV_ETH_F_CSUM_PARTIAL;
+	}
+	/*
+	 * A TSO super packet keeps its MSS so the peer can hand it to TCP as a
+	 * GSO skb (otherwise TCP sees a 64 KiB segment, mis-estimates rcv_mss
+	 * and warns about a "suspect GRO implementation").
+	 */
+	if (skb_is_gso(skb) && (m.flags & TBV_ETH_F_CSUM_PARTIAL)) {
+		unsigned int t = skb_shinfo(skb)->gso_type;
+
+		if (t & SKB_GSO_TCPV4)
+			m.flags |= TBV_ETH_F_GSO_TCPV4;
+		else if (t & SKB_GSO_TCPV6)
+			m.flags |= TBV_ETH_F_GSO_TCPV6;
+		if ((m.flags & (TBV_ETH_F_GSO_TCPV4 | TBV_ETH_F_GSO_TCPV6)) &&
+		    (t & SKB_GSO_TCP_ECN))
+			m.flags |= TBV_ETH_F_GSO_ECN;
+		if (m.flags & (TBV_ETH_F_GSO_TCPV4 | TBV_ETH_F_GSO_TCPV6))
+			m.gso_size = skb_shinfo(skb)->gso_size;
 	}
 	m.total = skb->len;
 	m.seq = (u32)atomic_inc_return(&eth->tx_seq);
@@ -339,6 +363,20 @@ void tbv_eth_rx(struct tbv_state *state, struct tbv_path *path,
 		kfree_skb(skb);
 		atomic64_inc(&eth->rx_dropped);
 		return;
+	}
+	/* Same as virtio-net GUEST_TSO: a GSO skb the stack re-checks (DODGY). */
+	if ((hdr->src_qp & (TBV_ETH_F_GSO_TCPV4 | TBV_ETH_F_GSO_TCPV6)) &&
+	    (hdr->src_qp & TBV_ETH_F_CSUM_PARTIAL) && hdr->rkey &&
+	    hdr->rkey <= U16_MAX && total > ETH_HLEN + hdr->rkey) {
+		struct skb_shared_info *si = skb_shinfo(skb);
+
+		si->gso_size = hdr->rkey;
+		si->gso_type = SKB_GSO_DODGY |
+			       ((hdr->src_qp & TBV_ETH_F_GSO_TCPV4) ?
+				SKB_GSO_TCPV4 : SKB_GSO_TCPV6);
+		if (hdr->src_qp & TBV_ETH_F_GSO_ECN)
+			si->gso_type |= SKB_GSO_TCP_ECN;
+		si->gso_segs = 0;
 	}
 	skb->protocol = eth_type_trans(skb, eth->dev);
 	atomic64_inc(&eth->rx_packets);
