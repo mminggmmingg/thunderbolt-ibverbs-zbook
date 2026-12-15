@@ -27,6 +27,19 @@
 #define TBV_ETH_QUEUE_LIMIT 512
 #define TBV_CONTROL_QUEUE_MULTIPLIER 4
 #define TBV_DATA_CREDIT_CONTROL_RESERVE 256
+/*
+ * 2026-12-15: under 4-ring bidirectional saturation the native RX rings lost
+ * frames (data and PATH_CREDIT; data credits leaked 28-259 of 768 per path).
+ * Data frames are bounded by credits, control frames are not: a few ms of
+ * RX-processing stall let ACK/credit frames fill the 256-frame reserve.
+ * native_rx_ring_size grows the RX ring while the data window stays at
+ * TBV_DATA_CREDIT_WINDOW_MAX, so all the extra slots are reserve.
+ */
+#define TBV_DATA_CREDIT_WINDOW_MAX 768
+static uint native_rx_ring_size = TBV_NATIVE_RING_SIZE;
+module_param(native_rx_ring_size, uint, 0444);
+MODULE_PARM_DESC(native_rx_ring_size,
+		 "Native RX ring frames, 256-4096 (default 1024). The data credit window stays <= 768, the rest is reserve for control frames");
 #define TBV_DATA_TX_MAX_INFLIGHT 32
 #define TBV_TX_POLL_DELAY_MS 1
 #define TBV_RX_SUPP_POLL_DELAY_MS 1
@@ -464,6 +477,8 @@ static u32 tbv_path_data_credit_window(u32 rx_ring_size)
 	else
 		credits = rx_ring_size - TBV_DATA_CREDIT_CONTROL_RESERVE;
 
+	if (credits > TBV_DATA_CREDIT_WINDOW_MAX)
+		credits = TBV_DATA_CREDIT_WINDOW_MAX;
 	if (credits > TBV_NATIVE_DATA_CREDIT_BATCH)
 		credits -= credits % TBV_NATIVE_DATA_CREDIT_BATCH;
 	if (!credits)
@@ -531,14 +546,27 @@ static int tbv_path_send_rx_credit(struct tbv_path *path, u32 credits)
 	u8 frame[TBV_NATIVE_DATA_HDR_SIZE];
 	int len;
 
+	bool cum = path->rail &&
+		   (READ_ONCE(path->rail->remote_caps) &
+		    TBV_NATIVE_WIRE_CAP_CREDIT_CUM);
+	int ret;
+
 	hdr.opcode = TBV_NATIVE_DATA_OP_PATH_CREDIT;
 	hdr.imm_data = credits;
+	if (cum) {
+		/* Called from RX completion only, so rx_credit_cum_sent is serialized. */
+		hdr.flags = TBV_NATIVE_DATA_F_CREDIT_CUM;
+		hdr.remote_addr = path->rx_credit_cum_sent + credits;
+	}
 
 	len = tbv_native_data_build_header(frame, sizeof(frame), &hdr);
 	if (len < 0)
 		return len;
 
-	return tbv_path_send(path, frame, len, TBV_PATH_SEND_CONTROL, NULL, NULL);
+	ret = tbv_path_send(path, frame, len, TBV_PATH_SEND_CONTROL, NULL, NULL);
+	if (!ret && cum)
+		path->rx_credit_cum_sent += credits;
+	return ret;
 }
 
 static void tbv_path_return_rx_data_credit(struct tbv_path *path, u32 credits)
@@ -592,6 +620,35 @@ static void tbv_path_return_rx_data_credit(struct tbv_path *path, u32 credits)
 	atomic64_add(send, &path->data_rx_credit_sent);
 }
 
+/*
+ * Credits to add for a valid PATH_CREDIT frame. With the cumulative flag the
+ * delta from the last cumulative value is used, which includes the credits of
+ * any PATH_CREDIT frame lost in between. A delta beyond the window can only
+ * mean the peer's path restarted: resync and add nothing. RX completion only.
+ */
+static u32 tbv_path_credit_from_frame(struct tbv_path *path,
+				      const struct tbv_native_data_header *hdr)
+{
+	u64 cum, delta;
+
+	if (!(hdr->flags & TBV_NATIVE_DATA_F_CREDIT_CUM))
+		return hdr->imm_data;
+
+	cum = hdr->remote_addr;
+	delta = cum - path->tx_credit_cum_seen;
+	path->tx_credit_cum_seen = cum;
+	if (!delta)
+		return 0;
+	if (delta > READ_ONCE(path->tx_remote_data_credit_max)) {
+		atomic64_inc(&path->data_tx_credit_resync);
+		return 0;
+	}
+	if (delta > hdr->imm_data)
+		atomic64_add(delta - hdr->imm_data,
+			     &path->data_tx_credit_recovered);
+	return (u32)delta;
+}
+
 static bool tbv_native_data_consumes_rx_credit(u8 opcode)
 {
 	switch (opcode) {
@@ -612,14 +669,16 @@ static bool tbv_native_data_consumes_rx_credit(u8 opcode)
 static bool
 tbv_native_data_valid_path_credit(const struct tbv_native_data_header *hdr)
 {
+	bool cum = hdr->flags == TBV_NATIVE_DATA_F_CREDIT_CUM;
+
 	return hdr->opcode == TBV_NATIVE_DATA_OP_PATH_CREDIT &&
 	       hdr->imm_data &&
-	       !hdr->flags &&
+	       (!hdr->flags || cum) &&
 	       !hdr->dest_qp &&
 	       !hdr->src_qp &&
 	       !hdr->psn &&
 	       !hdr->length &&
-	       !hdr->remote_addr &&
+	       (cum ? hdr->remote_addr >= hdr->imm_data : !hdr->remote_addr) &&
 	       !hdr->rkey;
 }
 
@@ -720,7 +779,8 @@ void tbv_path_default_config(enum tbv_backend_type backend,
 	case TBV_BACKEND_NATIVE:
 	default:
 		cfg->tx_ring_size = TBV_NATIVE_RING_SIZE;
-		cfg->rx_ring_size = TBV_NATIVE_RING_SIZE;
+		cfg->rx_ring_size = clamp_t(uint, READ_ONCE(native_rx_ring_size),
+					    256, 4096);
 		cfg->tx_flags = RING_FLAG_FRAME;
 		cfg->rx_flags = RING_FLAG_FRAME;
 		cfg->sof_mask = BIT(1);
@@ -1103,7 +1163,8 @@ static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
 				ret = tbv_native_data_parse_header(f->buf, len, &hdr);
 				if (!ret && hdr.opcode == TBV_NATIVE_DATA_OP_PATH_CREDIT) {
 					if (tbv_native_data_valid_path_credit(&hdr)) {
-						add_remote_credits = hdr.imm_data;
+						add_remote_credits =
+							tbv_path_credit_from_frame(path, &hdr);
 					} else {
 						atomic64_inc(&state->data_rx_bad_header);
 						atomic64_inc(&state->data_rx_bad_header_path_credit);

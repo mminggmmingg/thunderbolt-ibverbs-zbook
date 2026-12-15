@@ -42,6 +42,13 @@ enum tbv_native_data_flag {
 	TBV_NATIVE_DATA_F_LAST = 1u << 0,
 	TBV_NATIVE_DATA_F_SOLICITED = 1u << 1,
 	TBV_NATIVE_DATA_F_RAW_STREAM = 1u << 2,
+	/*
+	 * PATH_CREDIT only (2026-12-15): remote_addr carries the cumulative
+	 * number of credits this receiver has returned on the path, so a lost
+	 * PATH_CREDIT frame is made good by the next one. Sent only to a peer
+	 * that advertised TBV_NATIVE_WIRE_CAP_CREDIT_CUM.
+	 */
+	TBV_NATIVE_DATA_F_CREDIT_CUM = 1u << 3,
 };
 
 enum tbv_native_read_ack_status {

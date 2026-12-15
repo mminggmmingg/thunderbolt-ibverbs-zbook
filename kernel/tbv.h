@@ -224,6 +224,12 @@ struct tbv_path {
 	atomic64_t control_tx_queue_max_ms;
 	atomic64_t data_tx_credit_stalls;
 	atomic64_t data_tx_credit_received;
+	/* Cumulative PATH_CREDIT (2026-12-15): credits recovered from lost
+	 * credit frames, and resyncs after a peer path restart. */
+	atomic64_t data_tx_credit_recovered;
+	atomic64_t data_tx_credit_resync;
+	u64 tx_credit_cum_seen;	/* RX completion only */
+	u64 rx_credit_cum_sent;	/* RX completion only */
 	atomic64_t data_rx_completed;
 	atomic64_t data_rx_canceled;
 	atomic64_t data_rx_credit_sent;

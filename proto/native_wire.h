@@ -49,6 +49,8 @@ enum tbv_native_wire_cap {
 	TBV_NATIVE_WIRE_CAP_MULTI_RAIL = 1u << 2,
 	/* Peer accepts TBV_NATIVE_DATA_OP_ETH frames (tbv over ether). */
 	TBV_NATIVE_WIRE_CAP_ETH = 1u << 3,
+	/* Peer understands cumulative PATH_CREDIT (TBV_NATIVE_DATA_F_CREDIT_CUM). */
+	TBV_NATIVE_WIRE_CAP_CREDIT_CUM = 1u << 4,
 };
 
 enum tbv_native_wire_path_flag {

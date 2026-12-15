@@ -433,14 +433,17 @@ static int tbv_debugfs_peers_show(struct seq_file *s, void *unused)
 				   rail->remote_tx_hop,
 				   rail->remote_rx_hop);
 			seq_printf(s,
-				   "    data_tx_enqueued=%lld data_tx_posted=%lld data_tx_completed=%lld data_tx_credit_stalls=%lld data_tx_credit_received=%lld tx_credits=%u/%u\n",
+				   "    data_tx_enqueued=%lld data_tx_posted=%lld data_tx_completed=%lld data_tx_credit_stalls=%lld data_tx_credit_received=%lld tx_credits=%u/%u credit_recovered=%lld credit_resync=%lld rx_ring=%u\n",
 				   atomic64_read(&rail->path.data_tx_enqueued),
 				   atomic64_read(&rail->path.data_tx_posted),
 				   atomic64_read(&rail->path.data_tx_completed),
 				   atomic64_read(&rail->path.data_tx_credit_stalls),
 				   atomic64_read(&rail->path.data_tx_credit_received),
 				   rail->path.tx_remote_data_credits,
-				   rail->path.tx_remote_data_credit_max);
+				   rail->path.tx_remote_data_credit_max,
+				   atomic64_read(&rail->path.data_tx_credit_recovered),
+				   atomic64_read(&rail->path.data_tx_credit_resync),
+				   rail->path.cfg.rx_ring_size);
 			seq_printf(s,
 				   "    control_tx_enqueued=%lld control_tx_posted=%lld control_tx_completed=%lld control_tx_queue_max_ms=%lld\n",
 				   atomic64_read(&rail->path.control_tx_enqueued),
