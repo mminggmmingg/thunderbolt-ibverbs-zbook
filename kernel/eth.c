@@ -15,6 +15,7 @@
  * frame (it would reject the opcode and never return the RX credit).
  */
 
+#include <linux/dmi.h>
 #include <linux/etherdevice.h>
 #include <linux/jhash.h>
 #include <linux/module.h>
@@ -64,12 +65,13 @@ struct tbv_eth {
 static struct tbv_rail *tbv_eth_get_tx_rail(struct tbv_eth *eth)
 {
 	struct tbv_rail *rail;
+	unsigned long flags;
 
-	spin_lock_bh(&eth->lock);
+	spin_lock_irqsave(&eth->lock, flags);
 	rail = eth->tx_rail;
 	if (rail)
 		refcount_inc(&rail->refcnt);
-	spin_unlock_bh(&eth->lock);
+	spin_unlock_irqrestore(&eth->lock, flags);
 	return rail;
 }
 
@@ -141,6 +143,11 @@ static netdev_tx_t tbv_eth_xmit(struct sk_buff *skb, struct net_device *dev)
 	rail = tbv_eth_get_tx_rail(eth);
 	if (!rail)
 		goto drop;
+	/* A re-HELLO from an older peer can clear CAP_ETH without a down event. */
+	if (!(READ_ONCE(rail->remote_caps) & TBV_NATIVE_WIRE_CAP_ETH)) {
+		tbv_rail_put(rail);
+		goto drop;
+	}
 
 	max = READ_ONCE(eth_tx_max);
 	if (atomic_inc_return(&eth->tx_inflight) >= max)
@@ -204,10 +211,12 @@ static bool tbv_eth_rail_usable(const struct tbv_rail *rail)
 static void tbv_eth_take_rail_locked(struct tbv_eth *eth,
 				     struct tbv_rail *rail)
 {
+	unsigned long flags;
+
 	refcount_inc(&rail->refcnt);
-	spin_lock_bh(&eth->lock);
+	spin_lock_irqsave(&eth->lock, flags);
 	eth->tx_rail = rail;
-	spin_unlock_bh(&eth->lock);
+	spin_unlock_irqrestore(&eth->lock, flags);
 }
 
 /*
@@ -224,22 +233,21 @@ void tbv_eth_rail_event(struct tbv_state *state, struct tbv_rail *rail,
 	struct tbv_rail *pick = NULL;
 	struct tbv_peer *peer;
 	struct tbv_rail *pos;
-	bool had_rail;
+	unsigned long flags;
 
 	if (!eth || !rail)
 		return;
 
 	mutex_lock(&state->lock);
 	if (!up) {
-		spin_lock_bh(&eth->lock);
+		spin_lock_irqsave(&eth->lock, flags);
 		if (eth->tx_rail == rail) {
 			dropped = rail;
 			eth->tx_rail = NULL;
 		}
-		spin_unlock_bh(&eth->lock);
+		spin_unlock_irqrestore(&eth->lock, flags);
 	}
-	had_rail = eth->tx_rail != NULL;
-	if (!had_rail) {
+	if (!eth->tx_rail) {
 		if (up && tbv_eth_rail_usable(rail)) {
 			pick = rail;
 		} else {
@@ -254,24 +262,29 @@ void tbv_eth_rail_event(struct tbv_state *state, struct tbv_rail *rail,
 			}
 		}
 found:
-		if (pick)
+		if (pick) {
 			tbv_eth_take_rail_locked(eth, pick);
+			/* pick is only safe to dereference under state->lock. */
+			netdev_info(eth->dev, "TX rail peer=%u rail=%u lane=%u\n",
+				    pick->peer->peer_id, pick->rail_id,
+				    pick->native_lane);
+		}
+	}
+	/*
+	 * Carrier is decided and set under state->lock so concurrent up/down
+	 * events cannot leave it stale. netif_carrier_on/off do not sleep.
+	 */
+	if (eth->tx_rail) {
+		if (!netif_carrier_ok(eth->dev))
+			netif_carrier_on(eth->dev);
+	} else if (netif_carrier_ok(eth->dev)) {
+		netdev_info(eth->dev, "no usable rail — carrier off\n");
+		netif_carrier_off(eth->dev);
 	}
 	mutex_unlock(&state->lock);
 
 	if (dropped)
 		tbv_rail_put(dropped);
-
-	if (pick) {
-		netdev_info(eth->dev, "TX rail peer=%u rail=%u lane=%u\n",
-			    pick->peer->peer_id, pick->rail_id,
-			    pick->native_lane);
-		if (!netif_carrier_ok(eth->dev))
-			netif_carrier_on(eth->dev);
-	} else if (!had_rail && netif_carrier_ok(eth->dev)) {
-		netdev_info(eth->dev, "no usable rail — carrier off\n");
-		netif_carrier_off(eth->dev);
-	}
 }
 
 static int tbv_eth_open(struct net_device *dev)
@@ -322,6 +335,7 @@ int tbv_eth_init(struct tbv_state *state)
 {
 	struct net_device *dev;
 	struct tbv_eth *eth;
+	const char *sys_uuid;
 	u8 mac[ETH_ALEN];
 	u32 h;
 	int ret;
@@ -342,9 +356,15 @@ int tbv_eth_init(struct tbv_state *state)
 	spin_lock_init(&eth->lock);
 	INIT_WORK(&eth->kick_work, tbv_eth_kick_work);
 
-	/* Stable per host across reloads: locally administered, from the hostname. */
+	/*
+	 * Stable per host across reloads: locally administered, from the
+	 * hostname and the DMI system UUID (distinct even if hostnames match).
+	 */
 	h = jhash(init_utsname()->nodename,
 		  strnlen(init_utsname()->nodename, __NEW_UTS_LEN), 0x74626565);
+	sys_uuid = dmi_get_system_info(DMI_PRODUCT_UUID);
+	if (sys_uuid)
+		h = jhash(sys_uuid, strlen(sys_uuid), h);
 	mac[0] = 0x0a;
 	mac[1] = 0xbe;
 	mac[2] = h >> 24;
@@ -371,6 +391,7 @@ void tbv_eth_exit(struct tbv_state *state)
 {
 	struct tbv_eth *eth = state ? state->eth : NULL;
 	struct tbv_rail *rail;
+	unsigned long flags;
 
 	if (!eth)
 		return;
@@ -379,10 +400,10 @@ void tbv_eth_exit(struct tbv_state *state)
 	cancel_work_sync(&eth->kick_work);
 
 	mutex_lock(&state->lock);
-	spin_lock_bh(&eth->lock);
+	spin_lock_irqsave(&eth->lock, flags);
 	rail = eth->tx_rail;
 	eth->tx_rail = NULL;
-	spin_unlock_bh(&eth->lock);
+	spin_unlock_irqrestore(&eth->lock, flags);
 	state->eth = NULL;
 	mutex_unlock(&state->lock);
 	if (rail)
