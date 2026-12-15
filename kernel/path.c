@@ -1412,14 +1412,14 @@ const char *tbv_path_state_name(enum tbv_path_state state)
  * 2026-12-14: an NHI ring IRQ left by the kernel on a slow second-CCD core
  * (CPU 31 on both ZBooks) cut host-memory RDMA writes on that cable from
  * ~30 to ~24 Gb/s — TX completion, and with it the staging copy, runs on the
- * IRQ CPU. ring_irq_cpus pins this module's ring IRQs per Thunderbolt domain.
+ * IRQ CPU. ring_irq_cpus pins this module's ring IRQs per domain and native lane.
  */
 static char *ring_irq_cpus;
 module_param(ring_irq_cpus, charp, 0444);
 MODULE_PARM_DESC(ring_irq_cpus,
-		 "Comma-separated CPU per Thunderbolt domain for this module's ring IRQs: domain N uses entry N mod count (e.g. 12,2). Empty (default) keeps the kernel's choice");
+		 "Comma-separated CPUs for this module's ring IRQs: the rings of domain D, native lane L use entry (D + 2*L) mod count (e.g. 12,2,14,6). Empty (default) keeps the kernel's choice");
 
-static int tbv_ring_irq_cpu_for_domain(int domain)
+static int tbv_ring_irq_cpu_for(int slot)
 {
 	char buf[64];
 	char *p = buf;
@@ -1427,7 +1427,7 @@ static int tbv_ring_irq_cpu_for_domain(int domain)
 	int cpus[8];
 	int n = 0;
 
-	if (!ring_irq_cpus || !*ring_irq_cpus || domain < 0)
+	if (!ring_irq_cpus || !*ring_irq_cpus || slot < 0)
 		return -1;
 	strscpy(buf, ring_irq_cpus, sizeof(buf));
 	while ((tok = strsep(&p, ",")) && n < ARRAY_SIZE(cpus)) {
@@ -1440,14 +1440,15 @@ static int tbv_ring_irq_cpu_for_domain(int domain)
 		}
 		cpus[n++] = c;
 	}
-	return n ? cpus[domain % n] : -1;
+	return n ? cpus[slot % n] : -1;
 }
 
 static void tbv_path_place_ring_irqs(struct tbv_path *path,
 				     struct tb_xdomain *xd)
 {
 	int domain = xd && xd->tb ? xd->tb->index : -1;
-	int cpu = tbv_ring_irq_cpu_for_domain(domain);
+	u32 lane = path->rail ? path->rail->native_lane : 0;
+	int cpu = tbv_ring_irq_cpu_for(domain < 0 ? -1 : domain + 2 * (int)lane);
 	struct tb_ring *rings[] = { path->tx_ring, path->rx_ring };
 	int i;
 
@@ -1460,9 +1461,9 @@ static void tbv_path_place_ring_irqs(struct tbv_path *path,
 		if (!rings[i] || rings[i]->irq <= 0)
 			continue;
 		ret = irq_set_affinity(rings[i]->irq, cpumask_of(cpu));
-		pr_info("domain %d %s ring hop %d irq %d -> cpu %d%s\n", domain,
-			i ? "rx" : "tx", rings[i]->hop, rings[i]->irq, cpu,
-			ret ? " (failed)" : "");
+		pr_info("domain %d lane %u %s ring hop %d irq %d -> cpu %d%s\n",
+			domain, lane, i ? "rx" : "tx", rings[i]->hop,
+			rings[i]->irq, cpu, ret ? " (failed)" : "");
 	}
 }
 
