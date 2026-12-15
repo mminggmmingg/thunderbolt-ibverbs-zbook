@@ -5,10 +5,15 @@
  * so IP shares the NHI rings that RDMA already owns instead of needing
  * thunderbolt_net and its own ring.
  *
- * Phase 1 scope: one frame per packet (MTU = 4048 - 14), one TX rail at a
- * time (the first usable one; the next usable rail takes over when it goes
- * down), FIFO behind queued RDMA frames, no offloads. Point-to-point: every
- * usable native rail is assumed to reach the same remote host.
+ * A packet of up to 64 KiB (TSO/GSO super packets, or a large MTU) is split
+ * into frames of up to 4048 payload bytes that travel contiguously on one
+ * rail and are reassembled per RX path. Checksums are not computed: a
+ * CHECKSUM_PARTIAL skb carries csum_start/csum_offset to the peer, which
+ * delivers it as CHECKSUM_PARTIAL (the veth/virtio model) — integrity rests
+ * on the link, as it does for tbv RDMA. One TX rail at a time (the first
+ * usable one; the next takes over when it goes down); ETH frames are served
+ * ahead of queued RDMA data. Point-to-point: every usable native rail is
+ * assumed to reach the same remote host.
  *
  * A rail is usable when its data path is ready and its peer advertised
  * TBV_NATIVE_WIRE_CAP_ETH in HELLO — an older peer never receives an ETH
@@ -20,6 +25,7 @@
 #include <linux/jhash.h>
 #include <linux/module.h>
 #include <linux/netdevice.h>
+#include <linux/sizes.h>
 #include <linux/skbuff.h>
 #include <linux/utsname.h>
 #include <linux/workqueue.h>
@@ -37,13 +43,25 @@ static char *eth_ifname = "tbe%d";
 module_param(eth_ifname, charp, 0444);
 MODULE_PARM_DESC(eth_ifname, "Name of the tbv over ether net_device (default: tbe%d)");
 
-static unsigned int eth_tx_max = 256;
+static unsigned int eth_tx_max = 448;
 module_param(eth_tx_max, uint, 0644);
 MODULE_PARM_DESC(eth_tx_max,
-		 "Queued+in-flight ETH frames before the netdev queue stops (default: 256)");
+		 "Queued+in-flight ETH frames (not packets) before the netdev queue stops (default: 448)");
 
-#define TBV_ETH_MAX_FRAME	TBV_NATIVE_DATA_MAX_PAYLOAD
-#define TBV_ETH_MAX_MTU		(TBV_ETH_MAX_FRAME - ETH_HLEN)
+/* Payload bytes per frame and per packet. */
+#define TBV_ETH_CHUNK		TBV_NATIVE_DATA_MAX_PAYLOAD
+#define TBV_ETH_MAX_FRAMES	17
+#define TBV_ETH_MAX_PKT		(TBV_ETH_CHUNK * TBV_ETH_MAX_FRAMES)
+#define TBV_ETH_DEF_MTU		(TBV_ETH_CHUNK - ETH_HLEN)
+#define TBV_ETH_MAX_MTU		(SZ_64K - ETH_HLEN - 1)
+
+/*
+ * ETH header fields (opcode ETH; QP fields are unused by verbs here):
+ * length = this frame's bytes, frag_offset = its offset in the packet,
+ * imm_data = packet bytes, psn = packet sequence (same in all frames),
+ * dest_qp = csum_start << 16 | csum_offset, src_qp = TBV_ETH_F_* flags.
+ */
+#define TBV_ETH_F_CSUM_PARTIAL	BIT(0)
 
 struct tbv_eth {
 	struct tbv_state *state;
@@ -60,6 +78,14 @@ struct tbv_eth {
 	atomic64_t rx_packets;
 	atomic64_t rx_bytes;
 	atomic64_t rx_dropped;
+	atomic_t tx_seq;
+};
+
+struct tbv_eth_tx_meta {
+	u32 total;
+	u32 seq;
+	u32 csum;	/* dest_qp */
+	u32 flags;	/* src_qp */
 };
 
 static struct tbv_rail *tbv_eth_get_tx_rail(struct tbv_eth *eth)
@@ -86,14 +112,34 @@ static void tbv_eth_kick_work(struct work_struct *work)
 	tbv_rail_put(rail);
 }
 
-/* tbv_path_tx_stage_fn: copy the whole Ethernet frame after the 48-byte header. */
-static int tbv_eth_stage(void *ctx, u32 cookie, void *dst, u32 len)
+/* tbv_path_tx_stage_fn: copy packet bytes [offset, offset + len) after the header. */
+static int tbv_eth_stage(void *ctx, u32 offset, void *dst, u32 len)
 {
 	struct sk_buff *skb = ctx;
 
-	if (len != skb->len)
+	if (offset > skb->len || len > skb->len - offset)
 		return -EINVAL;
-	return skb_copy_bits(skb, 0, dst, len);
+	return skb_copy_bits(skb, offset, dst, len);
+}
+
+/* tbv_path_eth_hdr_fn */
+static void tbv_eth_build_hdr(void *hdr_ctx, u32 offset, u32 len, bool last,
+			      u8 *buf)
+{
+	const struct tbv_eth_tx_meta *m = hdr_ctx;
+	struct tbv_native_data_header hdr = {
+		.opcode = TBV_NATIVE_DATA_OP_ETH,
+		.flags = last ? TBV_NATIVE_DATA_F_LAST : 0,
+		.dest_qp = m->csum,
+		.src_qp = m->flags,
+		.psn = m->seq,
+		.length = len,
+		.imm_data = m->total,
+		.frag_offset = offset,
+	};
+
+	/* len <= TBV_ETH_CHUNK, so this cannot fail. */
+	tbv_native_data_build_header(buf, TBV_NATIVE_DATA_HDR_SIZE, &hdr);
 }
 
 static void tbv_eth_tx_release_slot(struct tbv_eth *eth)
@@ -105,40 +151,62 @@ static void tbv_eth_tx_release_slot(struct tbv_eth *eth)
 		netif_wake_queue(eth->dev);
 }
 
-/* tbv_path_tx_done_fn: frame sent (status 0), failed, or flushed with its path. */
-static void tbv_eth_tx_done(void *ctx, int status)
+/*
+ * tbv_path_tx_done_fn, once per frame (sent, failed, or flushed with its
+ * path). Every frame holds one skb reference; the last frame also counts the
+ * packet.
+ */
+static void tbv_eth_tx_done_frame(struct sk_buff *skb, int status, bool last)
 {
-	struct sk_buff *skb = ctx;
 	struct tbv_eth *eth = netdev_priv(skb->dev);
 
-	if (!status) {
-		atomic64_inc(&eth->tx_packets);
-		atomic64_add(skb->len, &eth->tx_bytes);
-		dev_consume_skb_any(skb);
-	} else {
-		atomic64_inc(&eth->tx_errors);
+	if (status) {
+		if (last)
+			atomic64_inc(&eth->tx_errors);
 		dev_kfree_skb_any(skb);
+	} else {
+		if (last) {
+			atomic64_inc(&eth->tx_packets);
+			atomic64_add(skb->len, &eth->tx_bytes);
+		}
+		dev_consume_skb_any(skb);
 	}
 	tbv_eth_tx_release_slot(eth);
+}
+
+static void tbv_eth_tx_done_frag(void *ctx, int status)
+{
+	tbv_eth_tx_done_frame(ctx, status, false);
+}
+
+static void tbv_eth_tx_done_last(void *ctx, int status)
+{
+	tbv_eth_tx_done_frame(ctx, status, true);
 }
 
 static netdev_tx_t tbv_eth_xmit(struct sk_buff *skb, struct net_device *dev)
 {
 	struct tbv_eth *eth = netdev_priv(dev);
-	struct tbv_native_data_header hdr = {};
-	u8 hbuf[TBV_NATIVE_DATA_HDR_SIZE];
+	struct tbv_eth_tx_meta m = {};
 	struct tbv_rail *rail;
 	unsigned int max;
+	u32 frames, i;
 	int ret;
 
-	if (skb->len < ETH_HLEN || skb->len > TBV_ETH_MAX_FRAME)
+	if (skb->len < ETH_HLEN || skb->len > TBV_ETH_MAX_PKT)
 		goto drop;
 
-	hdr.opcode = TBV_NATIVE_DATA_OP_ETH;
-	hdr.flags = TBV_NATIVE_DATA_F_LAST;
-	hdr.length = skb->len;
-	if (tbv_native_data_build_header(hbuf, sizeof(hbuf), &hdr) < 0)
-		goto drop;
+	if (skb->ip_summed == CHECKSUM_PARTIAL) {
+		int start = skb_checksum_start_offset(skb);
+
+		if (start < 0 || start > U16_MAX || skb->csum_offset > U16_MAX)
+			goto drop;
+		m.csum = (u32)start << 16 | skb->csum_offset;
+		m.flags |= TBV_ETH_F_CSUM_PARTIAL;
+	}
+	m.total = skb->len;
+	m.seq = (u32)atomic_inc_return(&eth->tx_seq);
+	frames = DIV_ROUND_UP(skb->len, TBV_ETH_CHUNK);
 
 	rail = tbv_eth_get_tx_rail(eth);
 	if (!rail)
@@ -150,20 +218,30 @@ static netdev_tx_t tbv_eth_xmit(struct sk_buff *skb, struct net_device *dev)
 	}
 
 	max = READ_ONCE(eth_tx_max);
-	if (atomic_inc_return(&eth->tx_inflight) >= max)
+	if (atomic_add_return(frames, &eth->tx_inflight) + TBV_ETH_MAX_FRAMES >
+	    max)
 		netif_stop_queue(dev);
 
-	ret = tbv_path_send_staged_atomic(&rail->path, hbuf, sizeof(hbuf),
-					  sizeof(hbuf) + skb->len,
-					  tbv_eth_stage, skb,
-					  tbv_eth_tx_done, skb);
+	/* One skb reference per frame; the stack's reference is the first. */
+	for (i = 1; i < frames; i++)
+		skb_get(skb);
+
+	ret = tbv_path_send_eth_frames(&rail->path, skb->len, TBV_ETH_CHUNK,
+				       TBV_NATIVE_DATA_HDR_SIZE,
+				       tbv_eth_build_hdr, &m,
+				       tbv_eth_stage, skb,
+				       tbv_eth_tx_done_frag,
+				       tbv_eth_tx_done_last);
 	tbv_rail_put(rail);
 	if (ret) {
-		tbv_eth_tx_release_slot(eth);
+		for (i = 1; i < frames; i++)
+			kfree_skb(skb);
+		for (i = 0; i < frames; i++)
+			tbv_eth_tx_release_slot(eth);
 		goto drop;
 	}
 
-	/* Scheduler runs in process context (see tbv_path_send_staged_atomic). */
+	/* Scheduler runs in process context (see tbv_path_send_eth_frames). */
 	queue_work(system_highpri_wq, &eth->kick_work);
 	return NETDEV_TX_OK;
 
@@ -173,28 +251,98 @@ drop:
 	return NETDEV_TX_OK;
 }
 
-/* Called from tbv_path_rx_complete (process context) for each ETH frame. */
-void tbv_eth_rx(struct tbv_state *state, const void *frame, u32 len)
+static void tbv_eth_rx_drop_partial(struct tbv_eth *eth,
+				    struct tbv_path *path)
+{
+	if (!path->rx_eth_skb)
+		return;
+	kfree_skb(path->rx_eth_skb);
+	path->rx_eth_skb = NULL;
+	atomic64_inc(&eth->rx_dropped);
+}
+
+/*
+ * Called from tbv_path_rx_complete for each ETH frame. RX completion is
+ * serialized per path (process context), so path->rx_eth_* need no lock.
+ * The frame buffer is reposted right after, so payload is copied.
+ */
+void tbv_eth_rx(struct tbv_state *state, struct tbv_path *path,
+		const struct tbv_native_data_header *hdr, const void *payload)
 {
 	struct tbv_eth *eth = state ? state->eth : NULL;
+	u32 total = hdr->imm_data;
+	u32 off = hdr->frag_offset;
+	u32 len = hdr->length;
+	bool last = hdr->flags & TBV_NATIVE_DATA_F_LAST;
 	struct sk_buff *skb;
 
 	if (!eth)
 		return;
-	if (len < ETH_HLEN || !netif_running(eth->dev)) {
-		atomic64_inc(&eth->rx_dropped);
+
+	if (off == 0) {
+		/* A new packet; anything half-built is lost. */
+		tbv_eth_rx_drop_partial(eth, path);
+		if (total < ETH_HLEN || total > TBV_ETH_MAX_PKT || !len ||
+		    len > total || !netif_running(eth->dev)) {
+			atomic64_inc(&eth->rx_dropped);
+			return;
+		}
+		skb = netdev_alloc_skb_ip_align(eth->dev, len);
+		if (!skb) {
+			atomic64_inc(&eth->rx_dropped);
+			return;
+		}
+		skb_put_data(skb, payload, len);
+		path->rx_eth_skb = skb;
+		path->rx_eth_off = len;
+		path->rx_eth_total = total;
+		path->rx_eth_seq = hdr->psn;
+	} else {
+		struct page *page;
+
+		skb = path->rx_eth_skb;
+		if (!skb || off != path->rx_eth_off ||
+		    total != path->rx_eth_total || hdr->psn != path->rx_eth_seq ||
+		    !len || len > total - off ||
+		    skb_shinfo(skb)->nr_frags >= MAX_SKB_FRAGS) {
+			if (skb)
+				tbv_eth_rx_drop_partial(eth, path);
+			else
+				atomic64_inc(&eth->rx_dropped);
+			return;
+		}
+		page = alloc_page(GFP_ATOMIC);
+		if (!page) {
+			tbv_eth_rx_drop_partial(eth, path);
+			return;
+		}
+		memcpy(page_address(page), payload, len);
+		skb_add_rx_frag(skb, skb_shinfo(skb)->nr_frags, page, 0, len,
+				PAGE_SIZE);
+		path->rx_eth_off += len;
+	}
+
+	if (path->rx_eth_off < total) {
+		if (last)
+			tbv_eth_rx_drop_partial(eth, path);
+		return;
+	}
+	if (!last) {
+		tbv_eth_rx_drop_partial(eth, path);
 		return;
 	}
 
-	skb = netdev_alloc_skb_ip_align(eth->dev, len);
-	if (!skb) {
+	path->rx_eth_skb = NULL;
+	if ((hdr->src_qp & TBV_ETH_F_CSUM_PARTIAL) &&
+	    !skb_partial_csum_set(skb, hdr->dest_qp >> 16,
+				  hdr->dest_qp & 0xffff)) {
+		kfree_skb(skb);
 		atomic64_inc(&eth->rx_dropped);
 		return;
 	}
-	skb_put_data(skb, frame, len);
 	skb->protocol = eth_type_trans(skb, eth->dev);
 	atomic64_inc(&eth->rx_packets);
-	atomic64_add(len, &eth->rx_bytes);
+	atomic64_add(total, &eth->rx_bytes);
 	netif_rx(skb);
 }
 
@@ -326,9 +474,18 @@ static void tbv_eth_setup(struct net_device *dev)
 {
 	ether_setup(dev);
 	dev->netdev_ops = &tbv_eth_netdev_ops;
+	/*
+	 * Frames are copied with skb_copy_bits (any layout) and checksums are
+	 * handed to the peer unfinished, so SG/HW_CSUM/TSO cost nothing here.
+	 * ethtool -K can turn them off for comparison.
+	 */
+	dev->hw_features = NETIF_F_SG | NETIF_F_HW_CSUM | NETIF_F_TSO |
+			   NETIF_F_TSO6 | NETIF_F_TSO_ECN;
+	dev->features = dev->hw_features;
+	netif_set_tso_max_size(dev, SZ_64K);
 	dev->min_mtu = ETH_MIN_MTU;
 	dev->max_mtu = TBV_ETH_MAX_MTU;
-	dev->mtu = TBV_ETH_MAX_MTU;
+	dev->mtu = TBV_ETH_DEF_MTU;
 }
 
 int tbv_eth_init(struct tbv_state *state)

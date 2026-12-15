@@ -191,6 +191,11 @@ struct tbv_path {
 	u32 tx_control_queued;
 	u32 tx_data_queued;
 	u32 tx_eth_queued;
+	/* tbv over ether RX reassembly (RX completion is serialized per path). */
+	struct sk_buff *rx_eth_skb;
+	u32 rx_eth_off;
+	u32 rx_eth_total;
+	u32 rx_eth_seq;
 	u32 tx_data_reserved;
 	u32 tx_data_queue_limit;
 	u32 tx_remote_data_credits;
@@ -849,10 +854,14 @@ int tbv_path_send_page_stream(struct tbv_path *path,
 			      void *meta_done_ctx,
 			      tbv_path_next_page_fn next, void *next_ctx);
 void tbv_path_kick_tx(struct tbv_path *path);
-int tbv_path_send_staged_atomic(struct tbv_path *path, const void *hdr,
-				u8 hdr_len, u32 len, tbv_path_tx_stage_fn stage,
-				void *stage_ctx, tbv_path_tx_done_fn done,
-				void *done_ctx);
+typedef void (*tbv_path_eth_hdr_fn)(void *hdr_ctx, u32 offset, u32 len,
+				    bool last, u8 *hdr);
+int tbv_path_send_eth_frames(struct tbv_path *path, u32 total_len,
+			     u32 max_chunk, u8 hdr_len,
+			     tbv_path_eth_hdr_fn hdr_fn, void *hdr_ctx,
+			     tbv_path_tx_stage_fn stage, void *ctx,
+			     tbv_path_tx_done_fn done_frag,
+			     tbv_path_tx_done_fn done_last);
 void tbv_path_cancel_data_done_ctx(struct tbv_path *path,
 				   tbv_path_tx_done_fn done, void *done_ctx);
 void tbv_path_cancel_data_owner_ctx(struct tbv_path *path, void *owner_ctx);
@@ -880,6 +889,8 @@ int tbv_eth_init(struct tbv_state *state);
 void tbv_eth_exit(struct tbv_state *state);
 void tbv_eth_rail_event(struct tbv_state *state, struct tbv_rail *rail,
 			bool up);
-void tbv_eth_rx(struct tbv_state *state, const void *frame, u32 len);
+struct tbv_native_data_header;
+void tbv_eth_rx(struct tbv_state *state, struct tbv_path *path,
+		const struct tbv_native_data_header *hdr, const void *payload);
 
 #endif

@@ -1130,10 +1130,9 @@ static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
 				    (hdr.flags & TBV_NATIVE_DATA_F_RAW_STREAM))
 					atomic64_inc(&state->data_rx_bad_frame);
 				else
-					tbv_eth_rx(state,
+					tbv_eth_rx(state, path, &hdr,
 						   (const u8 *)f->buf +
-						   TBV_NATIVE_DATA_HDR_SIZE,
-						   hdr.length);
+						   TBV_NATIVE_DATA_HDR_SIZE);
 			} else if (!ret &&
 					   (hdr.flags & TBV_NATIVE_DATA_F_RAW_STREAM)) {
 				if (len != TBV_NATIVE_DATA_HDR_SIZE ||
@@ -2280,64 +2279,90 @@ void tbv_path_kick_tx(struct tbv_path *path)
 }
 
 /*
- * tbv over ether (2026-12-14): queue one staged frame from atomic context
- * (ndo_start_xmit). hdr goes to control_buf; stage() fills the rest when the
- * scheduler has a DMA staging buffer. The frame is queued without kicking the
- * scheduler — the caller kicks it from process context, so ibdev's done
- * callbacks on scheduler error paths never run in softirq context.
- * Frames go to tx_eth_queue (own limit, ahead of tx_data_queue), so this never
- * consumes another sender's tx_data_reserved frames. On error nothing is
- * queued and done is not called.
+ * tbv over ether (2026-12-14): queue one Ethernet packet as ceil(total_len /
+ * max_chunk) frames from atomic context (ndo_start_xmit). hdr_fn writes each
+ * frame's header into control_buf; stage(ctx, offset, dst, len) copies that
+ * frame's payload when the scheduler has a DMA staging buffer. All frames go
+ * onto tx_eth_queue in one splice, so they stay contiguous on the wire (the
+ * scheduler serves tx_eth_queue ahead of data and never skips its head).
+ * Every frame calls done_frag, the last one done_last, each exactly once.
+ * The scheduler is not kicked here — the caller kicks it from process
+ * context, so ibdev's done callbacks on scheduler error paths never run in
+ * softirq context. tx_data_reserved is never touched. On error nothing is
+ * queued and no done callback runs.
  */
-int tbv_path_send_staged_atomic(struct tbv_path *path, const void *hdr,
-				u8 hdr_len, u32 len, tbv_path_tx_stage_fn stage,
-				void *stage_ctx, tbv_path_tx_done_fn done,
-				void *done_ctx)
+int tbv_path_send_eth_frames(struct tbv_path *path, u32 total_len,
+			     u32 max_chunk, u8 hdr_len,
+			     tbv_path_eth_hdr_fn hdr_fn, void *hdr_ctx,
+			     tbv_path_tx_stage_fn stage, void *ctx,
+			     tbv_path_tx_done_fn done_frag,
+			     tbv_path_tx_done_fn done_last)
 {
-	struct tbv_tx_packet *packet;
+	struct tbv_tx_packet *packet, *tmp;
 	unsigned long flags;
+	LIST_HEAD(frames);
+	u32 n, i, off;
+	int ret;
 
-	if (!path || !hdr || !stage || !hdr_len ||
-	    hdr_len > TBV_PATH_STAGE_HDR_MAX || hdr_len >= len ||
-	    len > TBV_DATA_FRAME_SIZE)
+	if (!path || !hdr_fn || !stage || !total_len || !max_chunk ||
+	    !hdr_len || hdr_len > TBV_PATH_STAGE_HDR_MAX ||
+	    max_chunk > TBV_DATA_FRAME_SIZE - hdr_len)
 		return -EINVAL;
+	n = DIV_ROUND_UP(total_len, max_chunk);
+	if (n > TBV_ETH_QUEUE_LIMIT)
+		return -EMSGSIZE;
 
-	packet = kzalloc(sizeof(*packet), GFP_ATOMIC);
-	if (!packet)
-		return -ENOMEM;
+	for (i = 0, off = 0; i < n; i++, off += max_chunk) {
+		u32 len = min(max_chunk, total_len - off);
+		bool last = i == n - 1;
 
-	INIT_LIST_HEAD(&packet->node);
-	packet->path = path;
-	packet->len = len;
-	packet->done = done;
-	packet->done_ctx = done_ctx;
-	packet->owner_ctx = done_ctx;
-	packet->sof = TBV_DATA_PDF_FRAME_START;
-	packet->eof = TBV_DATA_PDF_FRAME_END;
-	packet->stage = stage;
-	packet->stage_ctx = stage_ctx;
-	packet->stage_hdr_len = hdr_len;
-	memcpy(packet->control_buf, hdr, hdr_len);
+		packet = kzalloc(sizeof(*packet), GFP_ATOMIC);
+		if (!packet) {
+			ret = -ENOMEM;
+			goto err;
+		}
+		INIT_LIST_HEAD(&packet->node);
+		packet->path = path;
+		packet->len = hdr_len + len;
+		packet->done = last ? done_last : done_frag;
+		packet->done_ctx = ctx;
+		packet->owner_ctx = ctx;
+		packet->sof = TBV_DATA_PDF_FRAME_START;
+		packet->eof = TBV_DATA_PDF_FRAME_END;
+		packet->stage = stage;
+		packet->stage_ctx = ctx;
+		packet->stage_cookie = off;
+		packet->stage_hdr_len = hdr_len;
+		packet->eth = true;
+		packet->start_credit_group_frames = 1;
+		packet->queued = true;
+		hdr_fn(hdr_ctx, off, len, last, packet->control_buf);
+		list_add_tail(&packet->node, &frames);
+	}
 
 	spin_lock_irqsave(&path->tx_lock, flags);
 	if (path->state != TBV_PATH_TUNNEL_ENABLED) {
 		spin_unlock_irqrestore(&path->tx_lock, flags);
-		kfree(packet);
-		return -ENOTCONN;
+		ret = -ENOTCONN;
+		goto err;
 	}
-	if (path->tx_eth_queued >= TBV_ETH_QUEUE_LIMIT) {
+	if (path->tx_eth_queued + n > TBV_ETH_QUEUE_LIMIT) {
 		spin_unlock_irqrestore(&path->tx_lock, flags);
-		kfree(packet);
-		return -ENOBUFS;
+		ret = -ENOBUFS;
+		goto err;
 	}
-	packet->eth = true;
-	packet->start_credit_group_frames = 1;
-	packet->queued = true;
-	list_add_tail(&packet->node, &path->tx_eth_queue);
-	path->tx_eth_queued++;
-	atomic64_inc(&path->data_tx_enqueued);
+	list_splice_tail_init(&frames, &path->tx_eth_queue);
+	path->tx_eth_queued += n;
+	atomic64_add(n, &path->data_tx_enqueued);
 	spin_unlock_irqrestore(&path->tx_lock, flags);
 	return 0;
+
+err:
+	list_for_each_entry_safe(packet, tmp, &frames, node) {
+		list_del(&packet->node);
+		kfree(packet);
+	}
+	return ret;
 }
 
 int tbv_path_send(struct tbv_path *path, const void *data, u32 len,
@@ -2983,6 +3008,11 @@ void tbv_path_destroy(struct tbv_path *path, struct tb_xdomain *xd)
 	}
 
 	tbv_path_flush_tx_queue(path, -ECANCELED);
+	/* RX is stopped: drop a half-reassembled tbv over ether packet. */
+	if (path->rx_eth_skb) {
+		kfree_skb(path->rx_eth_skb);
+		path->rx_eth_skb = NULL;
+	}
 
 	if (path->rx_ring) {
 		tbv_path_free_frames(path, false);
