@@ -174,6 +174,13 @@ static int __init tbv_init(void)
 	tbv_driver_state.native_data = native_data;
 	tbv_driver_state.apple_data = apple_data;
 
+	/* Before services: rail events must find the net_device. */
+	ret = tbv_eth_init(&tbv_driver_state);
+	if (ret) {
+		tbv_core_exit(&tbv_driver_state);
+		goto err_path_symbols;
+	}
+
 	service_cfg.native_prtcstns = native_prtcstns;
 	service_cfg.apple_prtcstns = apple_prtcstns;
 	service_cfg.allocate_rings = allocate_rings;
@@ -184,6 +191,7 @@ static int __init tbv_init(void)
 	ret = tbv_services_start(&tbv_driver_state, bind_services,
 				 &service_cfg);
 	if (ret) {
+		tbv_eth_exit(&tbv_driver_state);
 		tbv_core_exit(&tbv_driver_state);
 		goto err_path_symbols;
 	}
@@ -191,6 +199,7 @@ static int __init tbv_init(void)
 	ret = tbv_ibdev_start(&tbv_driver_state, register_verbs);
 	if (ret) {
 		tbv_services_stop(&tbv_driver_state);
+		tbv_eth_exit(&tbv_driver_state);
 		tbv_core_exit(&tbv_driver_state);
 		goto err_path_symbols;
 	}
@@ -229,6 +238,8 @@ static void __exit tbv_exit(void)
 {
 	tbv_ibdev_stop(&tbv_driver_state);
 	tbv_services_stop(&tbv_driver_state);
+	/* After services: queued ETH skbs are freed through the net_device. */
+	tbv_eth_exit(&tbv_driver_state);
 	tbv_core_exit(&tbv_driver_state);
 	tbv_path_exit_optional_symbols();
 	pr_info("unloaded\n");

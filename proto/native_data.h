@@ -28,7 +28,14 @@ enum tbv_native_data_op {
 	TBV_NATIVE_DATA_OP_PATH_CREDIT = 9,
 	TBV_NATIVE_DATA_OP_RDMA_READ_ACK = 10,
 	TBV_NATIVE_DATA_OP_MAD = 11,
-	TBV_NATIVE_DATA_OP_MAX = TBV_NATIVE_DATA_OP_MAD,
+	/*
+	 * One Ethernet frame (tbv over ether, 2026-12-14). length = frame bytes
+	 * after this header; no QP fields. Sent only to a rail whose peer
+	 * advertised TBV_NATIVE_WIRE_CAP_ETH in HELLO: an older peer rejects
+	 * the opcode and would never return the RX credit.
+	 */
+	TBV_NATIVE_DATA_OP_ETH = 12,
+	TBV_NATIVE_DATA_OP_MAX = TBV_NATIVE_DATA_OP_ETH,
 };
 
 enum tbv_native_data_flag {

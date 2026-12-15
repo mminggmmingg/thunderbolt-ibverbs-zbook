@@ -304,6 +304,36 @@ static int test_apple_tx_window_policy(void)
 	return 0;
 }
 
+static int test_eth_frame_header(void)
+{
+	unsigned char buf[TBV_NATIVE_DATA_HDR_SIZE];
+	struct tbv_native_data_header in = {
+		.opcode = TBV_NATIVE_DATA_OP_ETH,
+		.flags = TBV_NATIVE_DATA_F_LAST,
+		.length = TBV_NATIVE_DATA_MAX_PAYLOAD,
+	};
+	struct tbv_native_data_header out;
+
+	if (TBV_NATIVE_WIRE_CAP_ETH & (TBV_NATIVE_WIRE_CAP_UC |
+				       TBV_NATIVE_WIRE_CAP_RC |
+				       TBV_NATIVE_WIRE_CAP_MULTI_RAIL))
+		return 1;
+	if (tbv_native_data_build_header(buf, sizeof(buf), &in) !=
+	    TBV_NATIVE_DATA_HDR_SIZE)
+		return 2;
+	if (tbv_native_data_parse_header(buf, sizeof(buf), &out) ||
+	    out.opcode != TBV_NATIVE_DATA_OP_ETH ||
+	    out.length != TBV_NATIVE_DATA_MAX_PAYLOAD)
+		return 3;
+	in.length = TBV_NATIVE_DATA_MAX_PAYLOAD + 1;
+	if (tbv_native_data_build_header(buf, sizeof(buf), &in) != -EMSGSIZE)
+		return 4;
+	buf[8] = TBV_NATIVE_DATA_OP_ETH + 1;
+	if (tbv_native_data_parse_header(buf, sizeof(buf), &out) != -EINVAL)
+		return 5;
+	return 0;
+}
+
 int main(void)
 {
 	unsigned char hello_buf[TBV_NATIVE_WIRE_HELLO_MSG_SIZE];
@@ -395,6 +425,8 @@ int main(void)
 		return 17;
 	if (test_apple_tx_window_policy())
 		return 18;
+	if (test_eth_frame_header())
+		return 19;
 
 	puts("protocol header smoke OK");
 	return 0;

@@ -9884,6 +9884,9 @@ int tbv_ibdev_rail_event(struct tbv_state *state, struct tbv_rail *rail,
 	if (!state || !rail)
 		return 0;
 
+	/* Carrier for tbv over ether follows rail data readiness, not verbs registration. */
+	tbv_eth_rail_event(state, rail, joined);
+
 	if (!joined) {
 		/*
 		 * Down edge is unconditional: even after tbv_ibdev_stop() has

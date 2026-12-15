@@ -32,6 +32,8 @@ static u32 tbv_native_control_caps(const struct tbv_state *state,
 		caps |= TBV_NATIVE_WIRE_CAP_RC;
 	if (peer->nr_rails > 1)
 		caps |= TBV_NATIVE_WIRE_CAP_MULTI_RAIL;
+	if (state->eth)
+		caps |= TBV_NATIVE_WIRE_CAP_ETH;
 
 	return caps;
 }
@@ -233,6 +235,7 @@ static int tbv_native_control_apply_remote(struct tbv_state *state,
 			rail->remote_transmit_path = remote->transmit_path;
 			rail->remote_tx_hop = remote->tx_hop;
 			rail->remote_rx_hop = remote->rx_hop;
+			rail->remote_caps = remote->capabilities;
 			tbv_path_set_remote_rx_capacity(&rail->path,
 							remote->rx_ring_size);
 			ret = 0;

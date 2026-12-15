@@ -597,6 +597,7 @@ static bool tbv_native_data_consumes_rx_credit(u8 opcode)
 	case TBV_NATIVE_DATA_OP_RDMA_READ_REQ:
 	case TBV_NATIVE_DATA_OP_RDMA_READ_RESP:
 	case TBV_NATIVE_DATA_OP_MAD:
+	case TBV_NATIVE_DATA_OP_ETH:
 		return true;
 	default:
 		return false;
@@ -1117,6 +1118,18 @@ static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
 								    0);
 					}
 				} else if (!ret &&
+					   hdr.opcode == TBV_NATIVE_DATA_OP_ETH) {
+				/* tbv over ether: one Ethernet frame after the header. */
+				return_rx_credits = 1;
+				if (hdr.length > len - TBV_NATIVE_DATA_HDR_SIZE ||
+				    (hdr.flags & TBV_NATIVE_DATA_F_RAW_STREAM))
+					atomic64_inc(&state->data_rx_bad_frame);
+				else
+					tbv_eth_rx(state,
+						   (const u8 *)f->buf +
+						   TBV_NATIVE_DATA_HDR_SIZE,
+						   hdr.length);
+			} else if (!ret &&
 					   (hdr.flags & TBV_NATIVE_DATA_F_RAW_STREAM)) {
 				if (len != TBV_NATIVE_DATA_HDR_SIZE ||
 				    !hdr.length ||
@@ -2233,6 +2246,66 @@ void tbv_path_kick_tx(struct tbv_path *path)
 {
 	if (path)
 		tbv_path_schedule_tx(path);
+}
+
+/*
+ * tbv over ether (2026-12-14): queue one staged frame from atomic context
+ * (ndo_start_xmit). hdr goes to control_buf; stage() fills the rest when the
+ * scheduler has a DMA staging buffer. The frame is queued without kicking the
+ * scheduler — the caller kicks it from process context, so ibdev's done
+ * callbacks on scheduler error paths never run in softirq context.
+ * Unlike tbv_path_enqueue_data() this never consumes another sender's
+ * tx_data_reserved frames. On error nothing is queued and done is not called.
+ */
+int tbv_path_send_staged_atomic(struct tbv_path *path, const void *hdr,
+				u8 hdr_len, u32 len, tbv_path_tx_stage_fn stage,
+				void *stage_ctx, tbv_path_tx_done_fn done,
+				void *done_ctx)
+{
+	struct tbv_tx_packet *packet;
+	unsigned long flags;
+
+	if (!path || !hdr || !stage || !hdr_len ||
+	    hdr_len > TBV_PATH_STAGE_HDR_MAX || hdr_len >= len ||
+	    len > TBV_DATA_FRAME_SIZE)
+		return -EINVAL;
+
+	packet = kzalloc(sizeof(*packet), GFP_ATOMIC);
+	if (!packet)
+		return -ENOMEM;
+
+	INIT_LIST_HEAD(&packet->node);
+	packet->path = path;
+	packet->len = len;
+	packet->done = done;
+	packet->done_ctx = done_ctx;
+	packet->owner_ctx = done_ctx;
+	packet->sof = TBV_DATA_PDF_FRAME_START;
+	packet->eof = TBV_DATA_PDF_FRAME_END;
+	packet->stage = stage;
+	packet->stage_ctx = stage_ctx;
+	packet->stage_hdr_len = hdr_len;
+	memcpy(packet->control_buf, hdr, hdr_len);
+
+	spin_lock_irqsave(&path->tx_lock, flags);
+	if (path->state != TBV_PATH_TUNNEL_ENABLED) {
+		spin_unlock_irqrestore(&path->tx_lock, flags);
+		kfree(packet);
+		return -ENOTCONN;
+	}
+	if (path->tx_data_queued + path->tx_data_reserved >=
+	    path->tx_data_queue_limit) {
+		spin_unlock_irqrestore(&path->tx_lock, flags);
+		kfree(packet);
+		return -ENOBUFS;
+	}
+	packet->start_credit_group_frames = 1;
+	packet->queued = true;
+	list_add_tail(&packet->node, &path->tx_data_queue);
+	path->tx_data_queued++;
+	atomic64_inc(&path->data_tx_enqueued);
+	spin_unlock_irqrestore(&path->tx_lock, flags);
+	return 0;
 }
 
 int tbv_path_send(struct tbv_path *path, const void *data, u32 len,

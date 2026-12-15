@@ -294,6 +294,8 @@ struct tbv_rail {
 	 * Undefined for non-native backends.
 	 */
 	u32 native_lane;
+	/* HELLO capabilities the peer advertised for this rail (0 until HELLO). */
+	u32 remote_caps;
 	bool active;
 	bool removing;
 	/*
@@ -457,8 +459,12 @@ struct tbv_configured_link {
 	char name[TBV_CONFIGURED_LINK_NAME_LEN];
 };
 
+struct tbv_eth;
+
 struct tbv_state {
 	struct tbv_resolved_config cfg;
+	/* tbv over ether net_device (eth.c); NULL unless eth_enable=1. */
+	struct tbv_eth *eth;
 	struct mutex lock;
 	struct list_head peers;
 	struct list_head configured_links;
@@ -840,6 +846,10 @@ int tbv_path_send_page_stream(struct tbv_path *path,
 			      void *meta_done_ctx,
 			      tbv_path_next_page_fn next, void *next_ctx);
 void tbv_path_kick_tx(struct tbv_path *path);
+int tbv_path_send_staged_atomic(struct tbv_path *path, const void *hdr,
+				u8 hdr_len, u32 len, tbv_path_tx_stage_fn stage,
+				void *stage_ctx, tbv_path_tx_done_fn done,
+				void *done_ctx);
 void tbv_path_cancel_data_done_ctx(struct tbv_path *path,
 				   tbv_path_tx_done_fn done, void *done_ctx);
 void tbv_path_cancel_data_owner_ctx(struct tbv_path *path, void *owner_ctx);
@@ -861,5 +871,12 @@ int tbv_core_init(struct tbv_state *state,
 		  const struct tbv_resolved_config *cfg,
 		  const struct tbv_tbnet_identity_config *identity_cfg);
 void tbv_core_exit(struct tbv_state *state);
+
+/* eth.c — tbv over ether */
+int tbv_eth_init(struct tbv_state *state);
+void tbv_eth_exit(struct tbv_state *state);
+void tbv_eth_rail_event(struct tbv_state *state, struct tbv_rail *rail,
+			bool up);
+void tbv_eth_rx(struct tbv_state *state, const void *frame, u32 len);
 
 #endif
