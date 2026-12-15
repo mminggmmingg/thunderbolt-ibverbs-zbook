@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 
+#include <linux/cpumask.h>
 #include <linux/errno.h>
+#include <linux/interrupt.h>
 #include <linux/dma-mapping.h>
 #include <linux/jiffies.h>
 #include <linux/module.h>
@@ -1406,6 +1408,64 @@ const char *tbv_path_state_name(enum tbv_path_state state)
 	}
 }
 
+/*
+ * 2026-12-14: an NHI ring IRQ left by the kernel on a slow second-CCD core
+ * (CPU 31 on both ZBooks) cut host-memory RDMA writes on that cable from
+ * ~30 to ~24 Gb/s — TX completion, and with it the staging copy, runs on the
+ * IRQ CPU. ring_irq_cpus pins this module's ring IRQs per Thunderbolt domain.
+ */
+static char *ring_irq_cpus;
+module_param(ring_irq_cpus, charp, 0444);
+MODULE_PARM_DESC(ring_irq_cpus,
+		 "Comma-separated CPU per Thunderbolt domain for this module's ring IRQs: domain N uses entry N mod count (e.g. 12,2). Empty (default) keeps the kernel's choice");
+
+static int tbv_ring_irq_cpu_for_domain(int domain)
+{
+	char buf[64];
+	char *p = buf;
+	char *tok;
+	int cpus[8];
+	int n = 0;
+
+	if (!ring_irq_cpus || !*ring_irq_cpus || domain < 0)
+		return -1;
+	strscpy(buf, ring_irq_cpus, sizeof(buf));
+	while ((tok = strsep(&p, ",")) && n < ARRAY_SIZE(cpus)) {
+		int c;
+
+		if (kstrtoint(tok, 10, &c) || c < 0 || c >= nr_cpu_ids ||
+		    !cpu_online(c)) {
+			pr_warn("ring_irq_cpus: ignoring '%s'\n", tok);
+			continue;
+		}
+		cpus[n++] = c;
+	}
+	return n ? cpus[domain % n] : -1;
+}
+
+static void tbv_path_place_ring_irqs(struct tbv_path *path,
+				     struct tb_xdomain *xd)
+{
+	int domain = xd && xd->tb ? xd->tb->index : -1;
+	int cpu = tbv_ring_irq_cpu_for_domain(domain);
+	struct tb_ring *rings[] = { path->tx_ring, path->rx_ring };
+	int i;
+
+	if (cpu < 0)
+		return;
+	for (i = 0; i < ARRAY_SIZE(rings); i++) {
+		int ret;
+
+		/* irq is 0 when the NHI shares one interrupt for all rings. */
+		if (!rings[i] || rings[i]->irq <= 0)
+			continue;
+		ret = irq_set_affinity(rings[i]->irq, cpumask_of(cpu));
+		pr_info("domain %d %s ring hop %d irq %d -> cpu %d%s\n", domain,
+			i ? "rx" : "tx", rings[i]->hop, rings[i]->irq, cpu,
+			ret ? " (failed)" : "");
+	}
+}
+
 int tbv_path_alloc_rings(struct tbv_path *path, struct tb_xdomain *xd,
 			 int requested_transmit_path)
 {
@@ -1497,6 +1557,7 @@ int tbv_path_alloc_rings(struct tbv_path *path, struct tb_xdomain *xd,
 	if (ret)
 		goto err_control_packets;
 
+	tbv_path_place_ring_irqs(path, xd);
 	path->state = TBV_PATH_RING_ALLOCATED;
 	return 0;
 
