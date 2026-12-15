@@ -128,6 +128,20 @@ MODULE_PARM_DESC(qp_timeout_ms,
 		 "Fallback milliseconds for pending native/Apple WRs and partial native receives "
 		 "when a QP has no verbs ACK timeout; 0 disables fallback timeout work");
 
+/*
+ * 2026-12-14: under 4-ring saturation plus bulk tbe0 TCP the ACK for a 1 MiB
+ * WRITE came back 70-1100 ms after its frames left, beyond the verbs timeout
+ * of 14 (4.096 us << 14 = 67 ms) that perftest and libtbvcoll use; spurious
+ * retransmits then broke the receiver's WRITE reassembly and the QPs failed
+ * (same messages as the deep-queue 4 MiB WRITE stall). The IB local ACK
+ * timeout is a minimum wait, so a longer one is allowed: RC timeouts below
+ * this floor are raised to it. 0 keeps the verbs value.
+ */
+static uint ack_timeout_min_ms;
+module_param(ack_timeout_min_ms, uint, 0644);
+MODULE_PARM_DESC(ack_timeout_min_ms,
+		 "Minimum RC ACK timeout in ms; a smaller verbs QP timeout is raised to it (0 = use the verbs value)");
+
 static uint apple_tx_max_inflight_wr = TBV_APPLE_TX_MAX_INFLIGHT_FRAMES_DEFAULT;
 module_param(apple_tx_max_inflight_wr, uint, 0644);
 MODULE_PARM_DESC(apple_tx_max_inflight_wr,
@@ -985,8 +999,14 @@ static unsigned long tbv_verbs_ack_timeout_jiffies(u8 timeout)
 static unsigned long
 tbv_qp_tx_timeout_jiffies_locked(const struct tbv_qp *tqp)
 {
-	if (tqp->type == IB_QPT_RC && tqp->ack_timeout_set)
-		return tbv_verbs_ack_timeout_jiffies(tqp->attr.timeout);
+	if (tqp->type == IB_QPT_RC && tqp->ack_timeout_set) {
+		unsigned long t = tbv_verbs_ack_timeout_jiffies(tqp->attr.timeout);
+		uint min_ms = READ_ONCE(ack_timeout_min_ms);
+
+		if (min_ms && t < msecs_to_jiffies(min_ms))
+			t = msecs_to_jiffies(min_ms);
+		return t;
+	}
 
 	return tbv_qp_fallback_timeout_jiffies();
 }

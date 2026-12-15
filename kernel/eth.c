@@ -74,6 +74,7 @@ struct tbv_eth {
 	spinlock_t lock;
 	struct tbv_rail *tx_rail;	/* holds one rail reference */
 	struct work_struct kick_work;
+	struct workqueue_struct *wq;
 	atomic_t tx_inflight;
 	atomic64_t tx_packets;
 	atomic64_t tx_bytes;
@@ -106,6 +107,13 @@ static struct tbv_rail *tbv_eth_get_tx_rail(struct tbv_eth *eth)
 	return rail;
 }
 
+/*
+ * Kick the scheduler for frames queued by xmit. While the ring has frames in
+ * flight, their TX completions run the scheduler anyway (tx_inflight is
+ * decremented before tbv_path_schedule_tx), so the kick would only end up
+ * draining RDMA data in this worker — 12-14 the kernel flagged it for hogging
+ * a CPU >10 ms 35 times. Runs on an unbound high-priority queue.
+ */
 static void tbv_eth_kick_work(struct work_struct *work)
 {
 	struct tbv_eth *eth = container_of(work, struct tbv_eth, kick_work);
@@ -113,7 +121,8 @@ static void tbv_eth_kick_work(struct work_struct *work)
 
 	if (!rail)
 		return;
-	tbv_path_kick_tx(&rail->path);
+	if (!atomic_read(&rail->path.tx_inflight))
+		tbv_path_kick_tx(&rail->path);
 	tbv_rail_put(rail);
 }
 
@@ -266,7 +275,7 @@ static netdev_tx_t tbv_eth_xmit(struct sk_buff *skb, struct net_device *dev)
 	}
 
 	/* Scheduler runs in process context (see tbv_path_send_eth_frames). */
-	queue_work(system_highpri_wq, &eth->kick_work);
+	queue_work(eth->wq, &eth->kick_work);
 	return NETDEV_TX_OK;
 
 drop:
@@ -550,6 +559,11 @@ int tbv_eth_init(struct tbv_state *state)
 	eth->dev = dev;
 	spin_lock_init(&eth->lock);
 	INIT_WORK(&eth->kick_work, tbv_eth_kick_work);
+	eth->wq = alloc_workqueue("tbv_eth", WQ_UNBOUND | WQ_HIGHPRI, 0);
+	if (!eth->wq) {
+		free_netdev(dev);
+		return -ENOMEM;
+	}
 
 	/*
 	 * Stable per host across reloads: locally administered, from the
@@ -571,6 +585,7 @@ int tbv_eth_init(struct tbv_state *state)
 	netif_carrier_off(dev);
 	ret = register_netdev(dev);
 	if (ret) {
+		destroy_workqueue(eth->wq);
 		free_netdev(dev);
 		return ret;
 	}
@@ -593,6 +608,7 @@ void tbv_eth_exit(struct tbv_state *state)
 
 	unregister_netdev(eth->dev);
 	cancel_work_sync(&eth->kick_work);
+	destroy_workqueue(eth->wq);
 
 	mutex_lock(&state->lock);
 	spin_lock_irqsave(&eth->lock, flags);
