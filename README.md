@@ -12,7 +12,7 @@ the measurement tools and reports, and the model pages.
 
 | | |
 |---|---|
-| Branch | **`zbook-tbv-ether`** (this branch, `bd6a905`) is installed on both nodes. `zbook-gpu-direct-fixes` (repo default) stops at the 2026-10-29 fixes |
+| Branch | **`zbook-tbv-ether`** (this branch, repo default since 2026-12-16; code at `bd6a905`) is installed on both nodes. `zbook-gpu-direct-fixes` (the default until then) stops at the 2026-10-29 fixes |
 | Upstream base | hellas-ai/thunderbolt-ibverbs v0.3.4 and later commits up to `d9c099b` (2026-10-16). Upstream's README is kept at the end of this page |
 | Hardware | Two HP ZBook Ultra G1a 14 (Ryzen AI MAX+ PRO 395, Radeon 8060S `gfx1151`, 128 GB). Each has two USB4 host interfaces (NHI), and two cables join them directly |
 | Kernel | Ubuntu 26.04.1, `7.0.0-1018-oem`, with a patched `thunderbolt.ko` ([`kernel-workflow/patches/`](kernel-workflow/patches/)) |
