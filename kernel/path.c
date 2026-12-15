@@ -21,6 +21,8 @@
 #define TBV_APPLE_RING_SIZE 1024
 #define TBV_DATA_FRAME_SIZE SZ_4K
 #define TBV_CONTROL_FRAME_SIZE 256
+/* Max ETH frames waiting on one path's tx_eth_queue. */
+#define TBV_ETH_QUEUE_LIMIT 512
 #define TBV_CONTROL_QUEUE_MULTIPLIER 4
 #define TBV_DATA_CREDIT_CONTROL_RESERVE 256
 #define TBV_DATA_TX_MAX_INFLIGHT 32
@@ -186,6 +188,7 @@ struct tbv_tx_packet {
 	bool raw_stream_start;
 	bool raw_stream_end;
 	bool raw_stream_counted;
+	bool eth;	/* queued on tx_eth_queue (tbv over ether) */
 	/* stage != NULL: buf 없음, 머리(stage_hdr_len 바이트)는 control_buf 에, 나머지는 스테이징 때 stage() 로 */
 	tbv_path_tx_stage_fn stage;
 	void *stage_ctx;
@@ -738,6 +741,7 @@ void tbv_path_init(struct tbv_path *path,
 	INIT_LIST_HEAD(&path->tx_data_free);
 	INIT_LIST_HEAD(&path->tx_control_queue);
 	INIT_LIST_HEAD(&path->tx_data_queue);
+	INIT_LIST_HEAD(&path->tx_eth_queue);
 	INIT_LIST_HEAD(&path->tx_zcopy_inflight);
 	INIT_DELAYED_WORK(&path->tx_poll_work, tbv_path_tx_poll_work);
 	INIT_DELAYED_WORK(&path->rx_supp_poll_work,
@@ -762,6 +766,7 @@ void tbv_path_reset(struct tbv_path *path)
 	INIT_LIST_HEAD(&path->tx_data_free);
 	INIT_LIST_HEAD(&path->tx_control_queue);
 	INIT_LIST_HEAD(&path->tx_data_queue);
+	INIT_LIST_HEAD(&path->tx_eth_queue);
 	INIT_LIST_HEAD(&path->tx_zcopy_inflight);
 	INIT_DELAYED_WORK(&path->tx_poll_work, tbv_path_tx_poll_work);
 	INIT_DELAYED_WORK(&path->rx_supp_poll_work,
@@ -1940,6 +1945,7 @@ static void tbv_path_schedule_tx(struct tbv_path *path)
 		spin_lock_irqsave(&path->tx_lock, flags);
 		if (path->state != TBV_PATH_TUNNEL_ENABLED ||
 		    (list_empty(&path->tx_control_queue) &&
+		     list_empty(&path->tx_eth_queue) &&
 		     list_empty(&path->tx_data_queue))) {
 			path->tx_scheduling = false;
 			spin_unlock_irqrestore(&path->tx_lock, flags);
@@ -1966,6 +1972,17 @@ static void tbv_path_schedule_tx(struct tbv_path *path)
 			packet = list_first_entry(&path->tx_control_queue,
 						  struct tbv_tx_packet, node);
 			from_control_queue = true;
+			needs_staging = true;
+		} else if (!list_empty(&path->tx_eth_queue)) {
+			/*
+			 * tbv over ether: a small IP frame goes ahead of queued
+			 * RDMA data (which can be ~250 MiB deep). It is still a
+			 * data frame: inflight cap, control reserve and remote
+			 * credits apply below.
+			 */
+			packet = list_first_entry(&path->tx_eth_queue,
+						  struct tbv_tx_packet, node);
+			from_control_queue = false;
 			needs_staging = true;
 		} else {
 			if (list_empty(&path->tx_data_queue)) {
@@ -2052,6 +2069,8 @@ static void tbv_path_schedule_tx(struct tbv_path *path)
 
 		if (from_control_queue)
 			path->tx_control_queued--;
+		else if (packet->eth)
+			path->tx_eth_queued--;
 		else
 			path->tx_data_queued--;
 		list_del_init(&packet->node);
@@ -2119,8 +2138,15 @@ static void tbv_path_schedule_tx(struct tbv_path *path)
 			if (ret == -ENOMEM &&
 			    path->state == TBV_PATH_TUNNEL_ENABLED &&
 			    (packet->done || packet->owner_ctx)) {
-				list_add(&packet->node, &path->tx_data_queue);
-				path->tx_data_queued++;
+				if (packet->eth) {
+					list_add(&packet->node,
+						 &path->tx_eth_queue);
+					path->tx_eth_queued++;
+				} else {
+					list_add(&packet->node,
+						 &path->tx_data_queue);
+					path->tx_data_queued++;
+				}
 				packet->queued = true;
 				packet->start_credit_group_frames =
 					old_start_credit_group_frames;
@@ -2220,6 +2246,11 @@ static void tbv_path_schedule_tx(struct tbv_path *path)
 			if (packet->control) {
 				list_add(&packet->node, &path->tx_control_queue);
 				path->tx_control_queued++;
+			} else if (packet->eth) {
+				list_add(&packet->node, &path->tx_eth_queue);
+				path->tx_eth_queued++;
+				packet->start_credit_group_frames =
+					old_start_credit_group_frames;
 			} else {
 				list_add(&packet->node, &path->tx_data_queue);
 				path->tx_data_queued++;
@@ -2254,8 +2285,9 @@ void tbv_path_kick_tx(struct tbv_path *path)
  * scheduler has a DMA staging buffer. The frame is queued without kicking the
  * scheduler — the caller kicks it from process context, so ibdev's done
  * callbacks on scheduler error paths never run in softirq context.
- * Unlike tbv_path_enqueue_data() this never consumes another sender's
- * tx_data_reserved frames. On error nothing is queued and done is not called.
+ * Frames go to tx_eth_queue (own limit, ahead of tx_data_queue), so this never
+ * consumes another sender's tx_data_reserved frames. On error nothing is
+ * queued and done is not called.
  */
 int tbv_path_send_staged_atomic(struct tbv_path *path, const void *hdr,
 				u8 hdr_len, u32 len, tbv_path_tx_stage_fn stage,
@@ -2293,16 +2325,16 @@ int tbv_path_send_staged_atomic(struct tbv_path *path, const void *hdr,
 		kfree(packet);
 		return -ENOTCONN;
 	}
-	if (path->tx_data_queued + path->tx_data_reserved >=
-	    path->tx_data_queue_limit) {
+	if (path->tx_eth_queued >= TBV_ETH_QUEUE_LIMIT) {
 		spin_unlock_irqrestore(&path->tx_lock, flags);
 		kfree(packet);
 		return -ENOBUFS;
 	}
+	packet->eth = true;
 	packet->start_credit_group_frames = 1;
 	packet->queued = true;
-	list_add_tail(&packet->node, &path->tx_data_queue);
-	path->tx_data_queued++;
+	list_add_tail(&packet->node, &path->tx_eth_queue);
+	path->tx_eth_queued++;
 	atomic64_inc(&path->data_tx_enqueued);
 	spin_unlock_irqrestore(&path->tx_lock, flags);
 	return 0;
@@ -2882,8 +2914,10 @@ static void tbv_path_flush_tx_queue(struct tbv_path *path, int status)
 	spin_lock_irqsave(&path->tx_lock, flags);
 	list_splice_init(&path->tx_control_queue, &control);
 	list_splice_init(&path->tx_data_queue, &data);
+	list_splice_init(&path->tx_eth_queue, &data);
 	path->tx_control_queued = 0;
 	path->tx_data_queued = 0;
+	path->tx_eth_queued = 0;
 	path->tx_data_reserved = 0;
 	path->tx_scheduling = false;
 	path->tx_raw_stream_active = false;

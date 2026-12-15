@@ -190,6 +190,7 @@ struct tbv_path {
 	u32 tx_data_packet_count;
 	u32 tx_control_queued;
 	u32 tx_data_queued;
+	u32 tx_eth_queued;
 	u32 tx_data_reserved;
 	u32 tx_data_queue_limit;
 	u32 tx_remote_data_credits;
@@ -201,6 +202,8 @@ struct tbv_path {
 	struct list_head tx_data_free;
 	struct list_head tx_control_queue;
 	struct list_head tx_data_queue;
+	/* tbv over ether frames: served after control, before data. */
+	struct list_head tx_eth_queue;
 	struct list_head tx_zcopy_inflight;
 	struct delayed_work tx_poll_work;
 	struct delayed_work rx_supp_poll_work;
