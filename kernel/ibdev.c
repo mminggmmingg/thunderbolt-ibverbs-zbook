@@ -3356,10 +3356,22 @@ static bool tbv_send_complete(struct tbv_send_ctx *send, int status)
 	if (send->mt_post_ns) {
 		const u64 t0 = send->mt_post_ns;
 		const u64 now = ktime_get_ns();
+		unsigned int nents = 0, orig = 0;
 
-		pr_info("tbv msgtrace tx qp=0x%x psn=%u op=%u bytes=%u post_us=%llu txdone_us=%lld ack_us=%lld done_us=%llu stalls=%lld retries=%u status=%d\n",
+		/* The dma-buf's DMA segments (fragmentation of the window). */
+		if (send->nsegs && send->segs[0].mr && send->segs[0].mr->dmabuf &&
+		    send->segs[0].mr->umem) {
+			struct ib_umem_dmabuf *udb =
+				to_ib_umem_dmabuf(send->segs[0].mr->umem);
+
+			if (udb->sgt) {
+				nents = udb->sgt->nents;
+				orig = udb->sgt->orig_nents;
+			}
+		}
+		pr_info("tbv msgtrace tx qp=0x%x psn=%u op=%u bytes=%u nents=%u/%u post_us=%llu txdone_us=%lld ack_us=%lld done_us=%llu stalls=%lld retries=%u status=%d\n",
 			tqp->base.qp_num, send->psn, send->opcode,
-			send->total_len,
+			send->total_len, nents, orig,
 			(send->mt_post_end_ns - t0) / 1000,
 			send->mt_txdone_ns ? (s64)(send->mt_txdone_ns - t0) / 1000 : -1LL,
 			send->mt_ack_ns ? (s64)(send->mt_ack_ns - t0) / 1000 : -1LL,
