@@ -22,6 +22,8 @@
  */
 #define TBV_APPLE_RING_SIZE 1024
 #define TBV_DATA_FRAME_SIZE SZ_4K
+/* Most payload frames in one raw sub-stream (2 MiB of 4 KiB pages). */
+#define TBV_PATH_RAW_SUB_FRAMES 512
 #define TBV_CONTROL_FRAME_SIZE 256
 /* Max ETH frames waiting on one path's tx_eth_queue. */
 #define TBV_ETH_QUEUE_LIMIT 512
@@ -193,6 +195,8 @@ struct tbv_tx_packet {
 	u8 sof;
 	u8 eof;
 	u32 start_credit_group_frames;
+	/* raw_stream_start: frames of this raw (sub-)stream, header included */
+	u32 raw_group_frames;
 	unsigned long queued_jiffies;
 	bool control;
 	bool pooled;
@@ -1040,6 +1044,7 @@ static void tbv_path_rx_start_raw(struct tbv_path *path,
 	path->rx_raw_imm_data = hdr->imm_data;
 	path->rx_raw_rkey = hdr->rkey;
 	path->rx_raw_base = hdr->remote_addr;
+	path->rx_raw_frag_base = hdr->frag_offset;
 	path->rx_raw_done = 0;
 	path->rx_raw_remaining = hdr->length;
 	path->rx_raw_pending = hdr->length != 0;
@@ -1070,6 +1075,7 @@ static void tbv_path_rx_raw_payload(struct tbv_path *path,
 	stream.imm_data = path->rx_raw_imm_data;
 	stream.remote_addr = path->rx_raw_base;
 	stream.rkey = path->rx_raw_rkey;
+	stream.frag_offset = path->rx_raw_frag_base;
 
 	ret = tbv_native_data_raw_payload_header(&stream, path->rx_raw_done,
 						 path->rx_raw_remaining, len,
@@ -1806,6 +1812,7 @@ static struct tbv_tx_packet *tbv_path_alloc_pooled_data_packet(
 	packet->raw_stream_end = false;
 	packet->raw_stream_counted = false;
 	packet->start_credit_group_frames = 0;
+	packet->raw_group_frames = 0;
 	packet->stage = NULL;
 	packet->stage_ctx = NULL;
 	return packet;
@@ -1951,7 +1958,12 @@ static int tbv_path_enqueue_data_list(struct tbv_path *path,
 	}
 
 	list_for_each_entry(packet, packets, node) {
-		packet->start_credit_group_frames = first ? count : 0;
+		/* Each raw sub-stream reserves credits for its own frames. */
+		if (packet->raw_stream_start && packet->raw_group_frames)
+			packet->start_credit_group_frames =
+				packet->raw_group_frames;
+		else
+			packet->start_credit_group_frames = first ? count : 0;
 		packet->queued = true;
 		path->tx_data_queued++;
 		atomic64_inc(&path->data_tx_enqueued);
@@ -2821,6 +2833,7 @@ int tbv_path_send_page_stream(struct tbv_path *path,
 	u32 max_raw_payload;
 	struct tbv_native_data_header stream_hdr;
 	u8 *hdr_buf;
+	u32 sub_max;
 	int ret;
 
 	if (!path || !hdr || !next || !total_length) {
@@ -2854,89 +2867,131 @@ int tbv_path_send_page_stream(struct tbv_path *path,
 		goto err_meta_done;
 	}
 
-	hdr_buf = kzalloc(TBV_NATIVE_DATA_HDR_SIZE, GFP_KERNEL);
-	if (!hdr_buf) {
-		ret = -ENOMEM;
-		goto err_release;
-	}
+	/*
+	 * A raw stream holds the path's control frames (credit returns, ACKs)
+	 * until it ends, so it starts only once the credits for all its frames
+	 * are here (see tbv_path_tx_schedule). A stream of more frames than the
+	 * peer's credit window can never start, and one near the window may not
+	 * either, because the receiver returns credits in batches: a 4 MiB
+	 * dma-buf SEND (1026 frames, window 768) stalled on 12-16. With a peer
+	 * that places sub-streams (TBV_NATIVE_WIRE_CAP_RAW_SUB), cut the message
+	 * into raw sub-streams of at most half the window, each with its own
+	 * header (frag_offset = its first byte, LAST only on the final one);
+	 * control frames pass between them. Without that peer, one stream.
+	 */
+	sub_max = U32_MAX;
+	if (meta_done_ctx && path->rail &&
+	    (READ_ONCE(path->rail->remote_caps) & TBV_NATIVE_WIRE_CAP_RAW_SUB)) {
+		u32 window = READ_ONCE(path->tx_remote_data_credit_max);
 
-	stream_hdr = *hdr;
-	stream_hdr.length = total_length;
-	stream_hdr.flags |= TBV_NATIVE_DATA_F_LAST |
-			    TBV_NATIVE_DATA_F_RAW_STREAM;
-	ret = tbv_native_data_build_header(hdr_buf, TBV_NATIVE_DATA_HDR_SIZE,
-					   &stream_hdr);
-	if (ret < 0) {
-		kfree(hdr_buf);
-		goto err_release;
+		sub_max = window ? clamp_t(u32, window / 2, 16,
+					   TBV_PATH_RAW_SUB_FRAMES) :
+				   TBV_PATH_RAW_SUB_FRAMES;
 	}
-
-	packet = tbv_path_alloc_data_packet_owned(path, hdr_buf,
-						  TBV_NATIVE_DATA_HDR_SIZE,
-						  meta_done, meta_done_ctx);
-	if (!packet) {
-		kfree(hdr_buf);
-		ret = -ENOMEM;
-		goto err_release;
-	}
-	packet->raw_stream_start = true;
-	list_add_tail(&packet->node, &packets);
-	packet_count++;
 
 	while (prepared < total_length) {
-		tbv_path_tx_done_fn done = NULL;
-		struct page *page = NULL;
-		void *done_ctx = NULL;
-		bool last;
-		bool premapped = false;
-		dma_addr_t dma = 0;
-		u32 page_off = 0;
-		u32 len = 0;
+		struct tbv_tx_packet *head;
+		u32 sub_start = prepared;
+		u32 sub_frames = 0;
 
-		ret = next(next_ctx, &page, &page_off, &len, &dma, &premapped,
-			   &done, &done_ctx);
-		if (ret)
-			goto err_release;
-		/* premapped(dma-buf/GPU): dma 는 이미 NHI-매핑, page 없음. */
-		if (!len || len > max_raw_payload ||
-		    len > total_length - prepared ||
-		    (!premapped && (!page || page_off > PAGE_SIZE ||
-				    len > PAGE_SIZE - page_off))) {
-			if (done)
-				done(done_ctx, -EINVAL);
-			ret = -EINVAL;
-			goto err_release;
-		}
-
-		last = prepared + len == total_length;
-
-		if (!premapped) {
-			dma = dma_map_page(dma_dev, page, page_off, len,
-					   DMA_TO_DEVICE);
-			if (dma_mapping_error(dma_dev, dma)) {
-				if (done)
-					done(done_ctx, -EIO);
-				ret = -EIO;
-				goto err_release;
-			}
-		}
-
-		/* unmap_dma=!premapped: dma-buf 매핑은 pin 이 소유(완료시 unmap 금지). */
-		packet = tbv_path_alloc_zcopy_packet(path, dma, len, !premapped,
-						     done, done_ctx);
-		if (!packet) {
-			if (!premapped)
-				dma_unmap_page(dma_dev, dma, len, DMA_TO_DEVICE);
-			if (done)
-				done(done_ctx, -ENOMEM);
+		hdr_buf = kzalloc(TBV_NATIVE_DATA_HDR_SIZE, GFP_KERNEL);
+		if (!hdr_buf) {
 			ret = -ENOMEM;
 			goto err_release;
 		}
-		packet->owner_ctx = meta_done_ctx ? meta_done_ctx : done_ctx;
-		packet->raw_stream_end = last;
-		list_add_tail(&packet->node, &packets);
+		/* The first header carries the completion; all name the owner. */
+		head = tbv_path_alloc_data_packet_owned(path, hdr_buf,
+						TBV_NATIVE_DATA_HDR_SIZE,
+						packet_count ? NULL : meta_done,
+						packet_count ? NULL :
+							       meta_done_ctx);
+		if (!head) {
+			kfree(hdr_buf);
+			ret = -ENOMEM;
+			goto err_release;
+		}
+		if (meta_done_ctx)
+			head->owner_ctx = meta_done_ctx;
+		head->raw_stream_start = true;
+		list_add_tail(&head->node, &packets);
 		packet_count++;
-		prepared += len;
+
+		while (prepared < total_length && sub_frames < sub_max) {
+			tbv_path_tx_done_fn done = NULL;
+			struct page *page = NULL;
+			void *done_ctx = NULL;
+			bool last;
+			bool premapped = false;
+			dma_addr_t dma = 0;
+			u32 page_off = 0;
+			u32 len = 0;
+
+			ret = next(next_ctx, &page, &page_off, &len, &dma,
+				   &premapped, &done, &done_ctx);
+			if (ret)
+				goto err_release;
+			/* premapped(dma-buf/GPU): dma 는 이미 NHI-매핑, page 없음. */
+			if (!len || len > max_raw_payload ||
+			    len > total_length - prepared ||
+			    (!premapped && (!page || page_off > PAGE_SIZE ||
+					    len > PAGE_SIZE - page_off))) {
+				if (done)
+					done(done_ctx, -EINVAL);
+				ret = -EINVAL;
+				goto err_release;
+			}
+
+			last = prepared + len == total_length;
+
+			if (!premapped) {
+				dma = dma_map_page(dma_dev, page, page_off, len,
+						   DMA_TO_DEVICE);
+				if (dma_mapping_error(dma_dev, dma)) {
+					if (done)
+						done(done_ctx, -EIO);
+					ret = -EIO;
+					goto err_release;
+				}
+			}
+
+			/* unmap_dma=!premapped: dma-buf 매핑은 pin 이 소유(완료시 unmap 금지). */
+			packet = tbv_path_alloc_zcopy_packet(path, dma, len,
+							     !premapped, done,
+							     done_ctx);
+			if (!packet) {
+				if (!premapped)
+					dma_unmap_page(dma_dev, dma, len,
+						       DMA_TO_DEVICE);
+				if (done)
+					done(done_ctx, -ENOMEM);
+				ret = -ENOMEM;
+				goto err_release;
+			}
+			sub_frames++;
+			packet->owner_ctx = meta_done_ctx ? meta_done_ctx :
+							    done_ctx;
+			packet->raw_stream_end = last || sub_frames == sub_max;
+			list_add_tail(&packet->node, &packets);
+			packet_count++;
+			prepared += len;
+		}
+
+		stream_hdr = *hdr;
+		stream_hdr.length = prepared - sub_start;
+		stream_hdr.frag_offset = hdr->frag_offset + sub_start;
+		if (prepared == total_length)
+			stream_hdr.flags |= TBV_NATIVE_DATA_F_LAST;
+		else
+			stream_hdr.flags &= ~(TBV_NATIVE_DATA_F_LAST |
+					      TBV_NATIVE_DATA_F_SOLICITED);
+		stream_hdr.flags |= TBV_NATIVE_DATA_F_RAW_STREAM;
+		ret = tbv_native_data_build_header(hdr_buf,
+						   TBV_NATIVE_DATA_HDR_SIZE,
+						   &stream_hdr);
+		if (ret < 0)
+			goto err_release;	/* the list frees hdr_buf */
+		/* One stream keeps the whole-list credit group (as before). */
+		head->raw_group_frames = sub_max == U32_MAX ? 0 : 1 + sub_frames;
 	}
 
 	ret = tbv_path_enqueue_data_list(path, &packets, packet_count,

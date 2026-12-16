@@ -215,7 +215,8 @@ tbv_native_data_raw_payload_header(const struct tbv_native_data_header *stream,
 				  (TBV_NATIVE_DATA_F_LAST |
 				   TBV_NATIVE_DATA_F_SOLICITED);
 	payload->length = payload_len;
-	payload->frag_offset = done;
+	/* A sub-stream starts at the header's frag_offset (0 for one stream). */
+	payload->frag_offset = stream->frag_offset + done;
 	return 0;
 }
 

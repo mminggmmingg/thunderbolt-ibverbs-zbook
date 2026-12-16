@@ -51,6 +51,12 @@ enum tbv_native_wire_cap {
 	TBV_NATIVE_WIRE_CAP_ETH = 1u << 3,
 	/* Peer understands cumulative PATH_CREDIT (TBV_NATIVE_DATA_F_CREDIT_CUM). */
 	TBV_NATIVE_WIRE_CAP_CREDIT_CUM = 1u << 4,
+	/*
+	 * Peer places a raw stream's payload at the stream header's frag_offset
+	 * (2026-12-16), so a sender may cut one message into several raw
+	 * streams. An older peer would place every stream at offset 0.
+	 */
+	TBV_NATIVE_WIRE_CAP_RAW_SUB = 1u << 5,
 };
 
 enum tbv_native_wire_path_flag {

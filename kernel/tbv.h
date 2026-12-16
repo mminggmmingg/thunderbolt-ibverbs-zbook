@@ -254,6 +254,7 @@ struct tbv_path {
 	u32 rx_raw_done;
 	u32 rx_raw_remaining;
 	u64 rx_raw_base;
+	u32 rx_raw_frag_base;	/* the raw (sub-)stream's first byte in the message */
 	bool rx_raw_pending;
 	bool tx_poll_enabled;
 	bool rx_supp_poll_enabled;
