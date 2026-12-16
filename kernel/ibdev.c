@@ -5709,6 +5709,11 @@ static int tbv_post_recv(struct ib_qp *qp, const struct ib_recv_wr *wr,
 	const struct ib_recv_wr *cur;
 	u32 posted = 0;
 	int ret;
+	/* msgtrace (diagnostic): time a post of a large receive buffer. */
+	const u64 mt_t0 = READ_ONCE(msgtrace_min_bytes) && wr && wr->num_sge == 1 &&
+			  wr->sg_list &&
+			  wr->sg_list->length >= READ_ONCE(msgtrace_min_bytes) ?
+			  ktime_get_ns() : 0;
 
 	if (!tbv_qp_allows_post(tqp)) {
 		if (bad_wr)
@@ -5767,6 +5772,10 @@ static int tbv_post_recv(struct ib_qp *qp, const struct ib_recv_wr *wr,
 		tbv_rx_drain_reorder_locked(tqp->owner, tqp, NULL);
 		mutex_unlock(&tqp->rx_lock);
 	}
+	if (mt_t0)
+		pr_info("tbv msgtrace recvpost qp=0x%x bytes=%u wrs=%u us=%llu\n",
+			tqp->base.qp_num, wr->sg_list->length, posted,
+			(ktime_get_ns() - mt_t0) / 1000);
 	return 0;
 
 err_bad:
