@@ -541,7 +541,23 @@ struct tbv_mr {
 	spinlock_t sg_hint_lock;
 	struct scatterlist *sg_hint;
 	size_t sg_hint_base;
+	/* Every TBV_SG_INDEX_STRIDE-th sg entry of a user MR with its byte
+	 * offset in the umem, built at registration and read-only after it
+	 * (2026-12-16). A copy whose offset lies before the hint, or past the
+	 * next mark after it, starts from the nearest mark at or before its
+	 * offset. Without it a WR into the second of three 48 MiB windows of
+	 * one MR walked ~12k entries per message, on both ends. Null for short
+	 * lists (and if the allocation failed: then the walk is as before). */
+	struct tbv_sg_mark *sg_index;
+	u32 sg_index_len;
 };
+
+struct tbv_sg_mark {
+	size_t base;
+	struct scatterlist *sg;
+};
+
+#define TBV_SG_INDEX_STRIDE 64
 
 struct tbv_ah {
 	struct ib_ah base;
@@ -915,6 +931,7 @@ static void tbv_mr_free(struct tbv_mr *mr)
 		ib_umem_release(mr->umem);
 	if (mr->owner)
 		atomic_dec(&mr->owner->verbs_mrs);
+	kvfree(mr->sg_index);
 	kfree(mr);
 }
 
@@ -6871,6 +6888,50 @@ static void tbv_qp_flush_apple_sq(struct tbv_qp *tqp)
  * __sg_page_iter_next().  This steps whole entries, from the MR's last
  * position when the offset lies at or after it.
  */
+/* Records every TBV_SG_INDEX_STRIDE-th entry of a user MR's sg list. */
+static void tbv_mr_build_sg_index(struct tbv_mr *mr)
+{
+	struct sg_table *sgt = &mr->umem->sgt_append.sgt;
+	struct scatterlist *sg;
+	unsigned int i;
+	size_t base = 0;
+	u32 n = 0;
+
+	if (sgt->orig_nents <= TBV_SG_INDEX_STRIDE)
+		return;
+	mr->sg_index = kvmalloc_array(DIV_ROUND_UP(sgt->orig_nents,
+						   TBV_SG_INDEX_STRIDE),
+				      sizeof(*mr->sg_index), GFP_KERNEL);
+	if (!mr->sg_index)
+		return;
+	for_each_sgtable_sg(sgt, sg, i) {
+		if (i % TBV_SG_INDEX_STRIDE == 0) {
+			mr->sg_index[n].base = base;
+			mr->sg_index[n].sg = sg;
+			n++;
+		}
+		base += sg->length;
+	}
+	mr->sg_index_len = n;
+}
+
+/* The last mark at or before `offset` (mark 0 is the head, base 0). */
+static const struct tbv_sg_mark *tbv_mr_sg_mark(const struct tbv_mr *mr,
+						size_t offset)
+{
+	u32 lo = 0, hi = mr->sg_index_len;
+
+	while (hi - lo > 1) {
+		u32 mid = lo + (hi - lo) / 2;
+
+		if (mr->sg_index[mid].base <= offset)
+			lo = mid;
+		else
+			hi = mid;
+	}
+	return &mr->sg_index[lo];
+}
+
 static int tbv_umem_sg_copy(struct tbv_mr *mr, size_t offset, void *buf,
 			    size_t len, bool to_mr)
 {
@@ -6887,6 +6948,15 @@ static int tbv_umem_sg_copy(struct tbv_mr *mr, size_t offset, void *buf,
 	if (!sg || offset < base) {
 		sg = sgt->sgl;
 		base = 0;
+	}
+	/* A mark between the start point and the offset is closer. */
+	if (mr->sg_index) {
+		const struct tbv_sg_mark *mark = tbv_mr_sg_mark(mr, offset);
+
+		if (mark->base > base) {
+			sg = mark->sg;
+			base = mark->base;
+		}
 	}
 	while (sg && offset >= base + sg->length) {
 		base += sg->length;
@@ -9647,9 +9717,11 @@ static struct ib_mr *tbv_reg_user_mr(struct ib_pd *pd, u64 start, u64 length,
 	mr->length = length;
 	mr->virt_addr = virt_addr;
 	mr->access = access;
+	tbv_mr_build_sg_index(mr);
 	ret = tbv_mr_publish(mr, pd);
 	if (ret) {
 		ib_umem_release(mr->umem);
+		kvfree(mr->sg_index);
 		kfree(mr);
 		return ERR_PTR(ret);
 	}
