@@ -4734,9 +4734,21 @@ static int tbv_native_send_ctx_post_frames(struct tbv_send_ctx *ctx,
 		    !tbv_should_zcopy_payload(ctx->total_len))
 			fragment_striping = true;
 
-		/* dma-buf 는 CPU copy 불가 → zcopy 필수(zcopy_min_bytes 무관), WRITE 만. */
-		zcopy_requested = !fragment_striping && tbv_send_ctx_is_write(ctx) &&
-				  (tbv_should_zcopy_payload(ctx->total_len) ||
+		/*
+		 * dma-buf SEND/SEND_IMM (2026-12-16): the CPU must not read the
+		 * dma-buf, so the payload goes as a raw page stream on the QP's
+		 * own path, like a dma-buf WRITE. No lane striping for it; the
+		 * receiver takes these 4096 B fragments in order. A zero-length
+		 * SEND has no segments (dmabuf_segs=false) and keeps the
+		 * header-only path.
+		 */
+		if (dmabuf_segs && tbv_send_ctx_is_send(ctx))
+			fragment_striping = false;
+
+		/* dma-buf 는 CPU copy 불가 → zcopy 필수(zcopy_min_bytes 무관). */
+		zcopy_requested = !fragment_striping &&
+				  ((tbv_send_ctx_is_write(ctx) &&
+				    tbv_should_zcopy_payload(ctx->total_len)) ||
 				   dmabuf_segs);
 		if (zcopy_requested) {
 			/* dma-buf: retransmit-안전 raw 제약 무시(copy 대안이 없음). */
@@ -6942,10 +6954,12 @@ static int tbv_umem_copy_to(struct tbv_mr *mr, u64 addr, const void *src,
 		 * (UMA 에선 DRAM->DRAM memcpy. vmap 미확보면 미지원.) */
 		if (!mr->dmabuf_vmapped)
 			return -EOPNOTSUPP;
-		/* dmabuf_map 은 dma-buf 전체를 0 부터 매핑한 것이고 ib_umem_offset() 은
-		 * 첫 페이지 내 오프셋만 돌려주므로, 등록 오프셋을 여기서 더해야 한다.
-		 * (없으면 nonzero offset MR 에 대한 RDMA_WRITE 가 송신측엔 SUCCESS 인데
-		 *  데이터는 dma-buf 선두에 기록되는 조용한 유실이 발생 — 2026-10-20 실측.) */
+		/* dmabuf_map 은 dma-buf 전체를 0 부터 매핑한 것이므로 dma-buf 안 위치는
+		 * 등록 오프셋 + MR 안 오프셋이다. ib_umem_offset() 은 등록 오프셋의 페이지 안
+		 * 부분(address & ~PAGE_MASK)이라 여기에 더하면 4K 비정렬 오프셋에서 두 번
+		 * 더해진다(2026-12-16 수정). 등록 오프셋을 빼먹으면 nonzero offset MR 에 대한
+		 * RDMA_WRITE 가 dma-buf 선두에 기록되는 조용한 유실 — 2026-10-20 실측. */
+		offset = addr - mr->start;
 		if (check_add_overflow(offset, (size_t)mr->dmabuf_offset, &offset))
 			return -EINVAL;
 		iosys_map_memcpy_to(&mr->dmabuf_map, offset, src, len);
@@ -8042,8 +8056,13 @@ static void tbv_rx_buffer_fragment_locked(struct tbv_state *state,
 				      "reorder window", true);
 		return;
 	}
-	if (!tbv_rx_fragment_shape(total_len, offset, hdr->length, last,
-				   &frag_idx, &frag_count)) {
+	/* Raw-stream (dma-buf SEND) fragments are cut at 4096 B. */
+	if (!((hdr->flags & TBV_NATIVE_DATA_F_INT_RAW) ?
+	      tbv_rx_fragment_shape_max(total_len, TBV_NATIVE_DATA_FRAME_SIZE,
+					offset, hdr->length, last, &frag_idx,
+					&frag_count) :
+	      tbv_rx_fragment_shape(total_len, offset, hdr->length, last,
+				    &frag_idx, &frag_count))) {
 		tbv_rx_send_error_ack(state, tqp, rx_path, hdr, psn,
 				      "bad fragment shape", false);
 		return;
@@ -8248,6 +8267,8 @@ static void tbv_rx_handle_send_fragment(struct tbv_state *state,
 	u32 copy_len;
 	bool last = hdr->flags & TBV_NATIVE_DATA_F_LAST;
 	bool with_imm = hdr->opcode == TBV_NATIVE_DATA_OP_SEND_IMM;
+	/* Fragment of a raw page stream (dma-buf SEND): in order, one path. */
+	bool raw = hdr->flags & TBV_NATIVE_DATA_F_INT_RAW;
 	u32 imm_data = with_imm ? hdr->rkey : 0;
 	const void *copy_payload = payload;
 
@@ -8258,7 +8279,8 @@ static void tbv_rx_handle_send_fragment(struct tbv_state *state,
 	    total_len > TBV_NATIVE_DATA_MAX_MSG_SIZE ||
 	    (!last && !hdr->length) ||
 	    (hdr->flags & ~(TBV_NATIVE_DATA_F_LAST |
-			    TBV_NATIVE_DATA_F_SOLICITED)) ||
+			    TBV_NATIVE_DATA_F_SOLICITED |
+			    TBV_NATIVE_DATA_F_INT_RAW)) ||
 	    (!with_imm && hdr->rkey) ||
 	    last != (frag_end64 == total_len)) {
 		tbv_rx_send_error_ack(state, tqp, rx_path, hdr, psn,
@@ -8281,7 +8303,12 @@ static void tbv_rx_handle_send_fragment(struct tbv_state *state,
 		tbv_rx_clear_rnr_locked(tqp, hdr->src_qp, psn);
 	}
 
-	if (state->native_fragment_striping) {
+	/*
+	 * Striped messages are reassembled by fragment index (4048 B shape).
+	 * Raw-stream fragments are 4096 B and in order on one path, so they
+	 * use the in-order branch below even when striping is on.
+	 */
+	if (state->native_fragment_striping && !raw) {
 		u32 frag_idx;
 		u32 frag_count;
 		s32 delta;
@@ -9518,6 +9545,12 @@ void tbv_ibdev_rx_frame(struct tbv_state *state, struct tbv_path *rx_path,
 				       "frame_len", &hdr, len, 0);
 		return;
 	}
+	/* F_INT_RAW is set only by the path layer on raw-stream fragments. */
+	if (hdr.flags & TBV_NATIVE_DATA_F_INT_RAW) {
+		tbv_rx_bad_header_note(state, rx_path, NULL, "int_raw_flag",
+				       &hdr, len, 0);
+		return;
+	}
 
 	payload = (const u8 *)data + TBV_NATIVE_DATA_HDR_SIZE;
 	tbv_ibdev_rx_native_frame(state, rx_path, &hdr, payload);
@@ -9627,11 +9660,12 @@ static struct ib_mr *tbv_reg_user_mr(struct ib_pd *pd, u64 start, u64 length,
  * Layer 2 (GPU-direct): register a dma-buf (e.g. ROCm GPU VRAM exported via
  * hipMemGetHandleForAddressRange) as an MR. ib_umem_dmabuf_get_pinned attaches
  * the dma-buf to pd->device->dma_device (= the USB4 NHI, c5:00.6) and maps it
- * into the NHI IOMMU domain. The mr->dmabuf flag routes every CPU-access helper
- * (copy_to/copy_from/page_from_addr/send-gather) to a clean -EOPNOTSUPP so GPU
- * device pages are NEVER touched by the CPU (no oops). The real GPU->wire DMA
- * path (feed the dma-buf sgt DMA addrs to the NHI frame post) is the remaining
- * datapath work; this cut proves registration + NHI dma_buf_attach succeed.
+ * into the NHI IOMMU domain. Datapath (2026-12-16):
+ *  - TX (RDMA_WRITE[_IMM], SEND[_IMM]): raw page stream, NHI reads the dma-buf
+ *    sgt DMA addresses directly, no CPU copy. If that path cannot be used
+ *    the WR fails with -EOPNOTSUPP instead of falling back to a CPU copy.
+ *  - RX (RECV SGE, WRITE target): memcpy into the dma_buf_vmap mapping taken
+ *    here, then wmb() before the CQE. Without a vmap, RX returns -EOPNOTSUPP.
  */
 static struct ib_mr *tbv_reg_user_mr_dmabuf(struct ib_pd *pd, u64 offset,
 					    u64 length, u64 virt_addr, int fd,

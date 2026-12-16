@@ -49,6 +49,14 @@ enum tbv_native_data_flag {
 	 * that advertised TBV_NATIVE_WIRE_CAP_CREDIT_CUM.
 	 */
 	TBV_NATIVE_DATA_F_CREDIT_CUM = 1u << 3,
+	/*
+	 * Receiver-internal only, never on the wire (2026-12-16): set by the
+	 * path layer on a SEND/SEND_IMM fragment it cut out of a raw page
+	 * stream (dma-buf SEND). Such fragments are 4096 B, arrive in order on
+	 * one path, and take the in-order receive branch. A wire frame that
+	 * carries this bit is a bad header.
+	 */
+	TBV_NATIVE_DATA_F_INT_RAW = 1u << 7,
 };
 
 enum tbv_native_read_ack_status {

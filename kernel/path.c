@@ -1082,6 +1082,11 @@ static void tbv_path_rx_raw_payload(struct tbv_path *path,
 		return;
 	}
 
+	/* dma-buf SEND: tell the SEND handler this fragment is raw (4096 B, in order). */
+	if (hdr.opcode == TBV_NATIVE_DATA_OP_SEND ||
+	    hdr.opcode == TBV_NATIVE_DATA_OP_SEND_IMM)
+		hdr.flags |= TBV_NATIVE_DATA_F_INT_RAW;
+
 	if (len == path->rx_raw_remaining)
 		path->rx_raw_pending = false;
 	path->rx_raw_done += len;
@@ -2834,8 +2839,11 @@ int tbv_path_send_page_stream(struct tbv_path *path,
 		ret = -ENOTCONN;
 		goto err_meta_done;
 	}
+	/* WRITE and (dma-buf) SEND raw frames carry a full 4096 B page each. */
 	if (hdr->opcode == TBV_NATIVE_DATA_OP_RDMA_WRITE ||
-	    hdr->opcode == TBV_NATIVE_DATA_OP_RDMA_WRITE_IMM)
+	    hdr->opcode == TBV_NATIVE_DATA_OP_RDMA_WRITE_IMM ||
+	    hdr->opcode == TBV_NATIVE_DATA_OP_SEND ||
+	    hdr->opcode == TBV_NATIVE_DATA_OP_SEND_IMM)
 		max_raw_payload = TBV_DATA_FRAME_SIZE;
 	else
 		max_raw_payload = TBV_NATIVE_DATA_MAX_PAYLOAD;
