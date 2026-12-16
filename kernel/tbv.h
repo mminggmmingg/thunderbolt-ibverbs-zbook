@@ -213,6 +213,12 @@ struct tbv_path {
 	struct delayed_work tx_poll_work;
 	struct delayed_work rx_supp_poll_work;
 	struct work_struct rx_wq_work;
+	/*
+	 * One consumer of the RX ring at a time (2026-12-16): the RX works and
+	 * tbv_path_rx_busy_poll take it around tb_ring_poll + frame callbacks,
+	 * so frames are still handled in ring order.
+	 */
+	struct mutex rx_poll_lock;
 	struct workqueue_struct *rx_wq;
 	atomic_t tx_inflight;
 	atomic64_t data_tx_enqueued;
@@ -241,6 +247,7 @@ struct tbv_path {
 	atomic64_t rx_supp_poll_completed;
 	atomic64_t rx_wq_calls;
 	atomic64_t rx_wq_completed;
+	atomic64_t rx_busy_poll_completed;
 	atomic64_t rx_wq_spin_hits;
 	atomic64_t rx_wq_unmasks;
 	unsigned long rx_supp_poll_until;
@@ -854,6 +861,7 @@ int tbv_path_send_marked_fill(struct tbv_path *path, u32 len,
 			      u8 sof, u8 eof, unsigned int flags,
 			      tbv_path_tx_fill_fn fill, void *fill_ctx,
 			      tbv_path_tx_done_fn done, void *done_ctx);
+u32 tbv_path_rx_busy_poll(struct tbv_path *path, u32 budget);
 int tbv_path_send_page_stream(struct tbv_path *path,
 			      const struct tbv_native_data_header *hdr,
 			      u32 total_length, unsigned int flags,

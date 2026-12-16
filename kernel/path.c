@@ -813,6 +813,7 @@ void tbv_path_init(struct tbv_path *path,
 	INIT_DELAYED_WORK(&path->rx_supp_poll_work,
 			  tbv_path_rx_supp_poll_work);
 	INIT_WORK(&path->rx_wq_work, tbv_path_rx_wq_work);
+	mutex_init(&path->rx_poll_lock);
 	atomic_set(&path->tx_inflight, 0);
 	path->local_transmit_path = -1;
 	path->local_tx_hop = -1;
@@ -838,6 +839,7 @@ void tbv_path_reset(struct tbv_path *path)
 	INIT_DELAYED_WORK(&path->rx_supp_poll_work,
 			  tbv_path_rx_supp_poll_work);
 	INIT_WORK(&path->rx_wq_work, tbv_path_rx_wq_work);
+	mutex_init(&path->rx_poll_lock);
 	atomic_set(&path->tx_inflight, 0);
 	path->local_transmit_path = -1;
 	path->local_tx_hop = -1;
@@ -938,11 +940,13 @@ static void tbv_path_rx_supp_poll_work(struct work_struct *work)
 		return;
 
 	atomic64_inc(&path->rx_supp_poll_calls);
+	mutex_lock(&path->rx_poll_lock);
 	while ((frame = tb_ring_poll(ring))) {
 		if (frame->callback)
 			frame->callback(ring, frame, false);
 		completed++;
 	}
+	mutex_unlock(&path->rx_poll_lock);
 	if (completed)
 		atomic64_add(completed, &path->rx_supp_poll_completed);
 
@@ -969,6 +973,7 @@ static void tbv_path_rx_wq_work(struct work_struct *work)
 		return;
 
 	atomic64_inc(&path->rx_wq_calls);
+	mutex_lock(&path->rx_poll_lock);
 	for (;;) {
 		while (completed < TBV_RX_WQ_BUDGET &&
 		       (frame = tb_ring_poll(ring))) {
@@ -1023,6 +1028,7 @@ static void tbv_path_rx_wq_work(struct work_struct *work)
 			frame->callback(ring, frame, false);
 		completed++;
 	}
+	mutex_unlock(&path->rx_poll_lock);
 	if (completed)
 		atomic64_add(completed, &path->rx_wq_completed);
 	if (spin_hits)
@@ -1105,6 +1111,36 @@ static void tbv_path_rx_raw_payload(struct tbv_path *path,
 	path->rx_raw_remaining -= len;
 	if (state)
 		tbv_ibdev_rx_native_frame(state, path, &hdr, payload);
+}
+
+/*
+ * Busy-poll (2026-12-16): a thread waiting in poll_cq on an empty CQ handles
+ * the completed RX frames itself, so a frame does not wait for the ring
+ * interrupt and an RX work wake-up (25-100 us after an idle gap). Takes the
+ * ring only when no RX work holds it; returns the frames handled.
+ */
+u32 tbv_path_rx_busy_poll(struct tbv_path *path, u32 budget)
+{
+	struct ring_frame *frame;
+	struct tb_ring *ring;
+	u32 done = 0;
+
+	if (!mutex_trylock(&path->rx_poll_lock))
+		return 0;
+	ring = READ_ONCE(path->rx_ring);
+	if (ring && !READ_ONCE(path->rx_wq_stopping) &&
+	    (path->state == TBV_PATH_RING_STARTED ||
+	     path->state == TBV_PATH_TUNNEL_ENABLED)) {
+		while (done < budget && (frame = tb_ring_poll(ring))) {
+			if (frame->callback)
+				frame->callback(ring, frame, false);
+			done++;
+		}
+	}
+	mutex_unlock(&path->rx_poll_lock);
+	if (done)
+		atomic64_add(done, &path->rx_busy_poll_completed);
+	return done;
 }
 
 static void tbv_path_zcopy_tx_complete(struct tb_ring *ring,
@@ -3192,6 +3228,9 @@ void tbv_path_destroy(struct tbv_path *path, struct tb_xdomain *xd)
 	 */
 	WRITE_ONCE(path->rx_wq_stopping, true);
 	cancel_work_sync(&path->rx_wq_work);
+	/* A busy poller checks rx_wq_stopping under the lock: let it finish. */
+	mutex_lock(&path->rx_poll_lock);
+	mutex_unlock(&path->rx_poll_lock);
 	if (rings_started) {
 		if (path->rx_ring)
 			tb_ring_stop(path->rx_ring);

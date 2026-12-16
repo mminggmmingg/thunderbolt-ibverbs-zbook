@@ -119,6 +119,16 @@ MODULE_PARM_DESC(tx_stage_copy,
 
 static uint zcopy_min_bytes;
 module_param(zcopy_min_bytes, uint, 0644);
+/*
+ * 2026-12-16: poll_cq on an empty CQ handles completed RX frames itself
+ * (tbv_path_rx_busy_poll). The usb4_rdma provider returns 0 from its shared
+ * counter without entering the kernel, so only a caller that enters the
+ * kernel while it waits (ibv_cmd_poll_cq) gets this; others are unchanged.
+ */
+static bool busy_poll_cq = true;
+module_param(busy_poll_cq, bool, 0644);
+MODULE_PARM_DESC(busy_poll_cq,
+		 "poll_cq on an empty CQ polls the native RX rings (busy-poll). Default Y; read per call.");
 MODULE_PARM_DESC(zcopy_min_bytes,
 		 "Minimum native bytes before raw zero-copy streaming is requested; retryable native RC WRITE falls back to framed copies");
 
@@ -9300,6 +9310,44 @@ complete_ack:
 	tbv_read_ctx_put(read);
 }
 
+#define TBV_BUSY_POLL_MAX_PATHS 8
+#define TBV_BUSY_POLL_BUDGET 64
+
+/*
+ * Handles completed RX frames of this state's native data paths in the
+ * caller's context (see busy_poll_cq). Skips when the state lock is busy or
+ * the caller cannot sleep. Returns the frames handled.
+ */
+static u32 tbv_state_rx_busy_poll(struct tbv_state *state)
+{
+	struct tbv_path *paths[TBV_BUSY_POLL_MAX_PATHS];
+	struct tbv_peer *peer;
+	struct tbv_rail *rail;
+	u32 count = 0;
+	u32 done = 0;
+	u32 i;
+
+	if (!state || !in_task() || irqs_disabled() ||
+	    !mutex_trylock(&state->lock))
+		return 0;
+	list_for_each_entry(peer, &state->peers, node) {
+		if (peer->backend != TBV_BACKEND_NATIVE)
+			continue;
+		list_for_each_entry(rail, &peer->rails, node) {
+			if (count == ARRAY_SIZE(paths))
+				break;
+			if (tbv_rail_get_data_ready_locked(rail))
+				paths[count++] = &rail->path;
+		}
+	}
+	mutex_unlock(&state->lock);
+
+	for (i = 0; i < count; i++)
+		done += tbv_path_rx_busy_poll(paths[i], TBV_BUSY_POLL_BUDGET);
+	tbv_release_path_refs(paths, count);
+	return done;
+}
+
 static int tbv_poll_cq(struct ib_cq *cq, int num_entries, struct ib_wc *wc)
 {
 	struct tbv_cq *tcq = container_of(cq, struct tbv_cq, base);
@@ -9309,6 +9357,10 @@ static int tbv_poll_cq(struct ib_cq *cq, int num_entries, struct ib_wc *wc)
 
 	if (num_entries <= 0 || !wc)
 		return 0;
+
+	/* Empty CQ: handle arrived RX frames here first (busy_poll_cq). */
+	if (READ_ONCE(busy_poll_cq) && !READ_ONCE(tcq->count))
+		tbv_state_rx_busy_poll(tcq->owner);
 
 	spin_lock_irqsave(&tcq->lock, flags);
 	while (polled < num_entries && tcq->count) {
