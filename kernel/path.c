@@ -2876,6 +2876,7 @@ int tbv_path_send_page_stream(struct tbv_path *path,
 	struct tbv_native_data_header stream_hdr;
 	u8 *hdr_buf;
 	u32 sub_max;
+	u32 enqueued = 0;
 	int ret;
 
 	if (!path || !hdr || !next || !total_length) {
@@ -3039,15 +3040,42 @@ int tbv_path_send_page_stream(struct tbv_path *path,
 			goto err_release;	/* the list frees hdr_buf */
 		/* One stream keeps the whole-list credit group (as before). */
 		head->raw_group_frames = sub_max == U32_MAX ? 0 : 1 + sub_frames;
+		/*
+		 * Sub-streams go out as soon as each is built (2026-12-16): a
+		 * 20 MiB message used to spend ~400 us building all its 5,000+
+		 * packets before its first frame left. Each sub-stream is
+		 * self-contained (header + frames), so another sender's packets
+		 * between two of them are harmless.
+		 */
+		if (sub_max != U32_MAX) {
+			ret = tbv_path_enqueue_data_list(
+				path, &packets, 1 + sub_frames,
+				send_flags & TBV_PATH_SEND_DEFER);
+			if (ret)
+				goto err_release;
+			enqueued += 1 + sub_frames;
+		}
 	}
 
-	ret = tbv_path_enqueue_data_list(path, &packets, packet_count,
-					 send_flags & TBV_PATH_SEND_DEFER);
-	if (ret)
-		goto err_release;
+	if (sub_max == U32_MAX) {
+		ret = tbv_path_enqueue_data_list(path, &packets, packet_count,
+						 send_flags & TBV_PATH_SEND_DEFER);
+		if (ret)
+			goto err_release;
+	}
 	return 0;
 
 err_release:
+	/*
+	 * Part of the message is already queued: drop the rest and report
+	 * success. The WR stays queued, so its ACK timeout resends the whole
+	 * message (the receiver keeps what it already placed). Failing the WR
+	 * here would leave the peer waiting for this PSN forever.
+	 */
+	if (enqueued) {
+		tbv_path_release_packet_list(&packets, -ECANCELED);
+		return 0;
+	}
 	if (!packet_count && meta_done)
 		meta_done(meta_done_ctx, ret);
 	tbv_path_release_packet_list(&packets, ret);
