@@ -688,6 +688,7 @@ struct tbv_send_page_stream {
 	u32 total_len;
 	u32 max_chunk;
 	int nsegs;
+	struct tbv_dma_cursor dma_cur;
 };
 
 struct tbv_apple_send_fill {
@@ -723,9 +724,21 @@ static int tbv_send_read_response_ctx(struct tbv_read_resp_ctx *ctx);
 static int tbv_umem_page_from_addr(struct tbv_mr *mr, u64 addr, u32 max_len,
 				   struct page **page_out,
 				   u32 *page_off_out, u32 *len_out);
+/*
+ * Where the last dma-buf lookup of one stream landed (2026-12-16): the
+ * chunks of a WR go in order, so the next lookup continues from here
+ * instead of walking the sg table from its head for every 4 KiB chunk.
+ */
+struct tbv_dma_cursor {
+	const struct tbv_mr *mr;
+	struct scatterlist *sg;
+	unsigned int idx;
+	size_t base;	/* byte offset of sg within the umem's DMA ranges */
+};
 /* Layer2: dma-buf(GPU) MR 의 NHI-매핑 sgt 에서 dma_addr 직접 얻기(dma_map 불필요). */
 static int tbv_umem_dma_from_addr(struct tbv_mr *mr, u64 addr, u32 max_len,
-				  dma_addr_t *dma_out, u32 *len_out);
+				  dma_addr_t *dma_out, u32 *len_out,
+				  struct tbv_dma_cursor *cur);
 static int tbv_rx_copy_to_wqe(struct tbv_state *state,
 			      const struct tbv_recv_wqe *wqe, u32 offset,
 			      const void *payload, u32 len, u32 *delivered);
@@ -4551,7 +4564,8 @@ static int tbv_send_page_stream_next(void *ctx, struct page **page,
 		if (seg->mr->dmabuf) {
 			/* GPU: NHI-매핑 sgt 의 dma_addr 직접 사용(dma_map 불필요). */
 			ret = tbv_umem_dma_from_addr(seg->mr, seg->addr + seg_off,
-						     remaining, dma, length);
+						     remaining, dma, length,
+						     &stream->dma_cur);
 			if (ret)
 				return ret;
 			*premapped = true;
@@ -4604,6 +4618,7 @@ static bool tbv_page_zcopy_safe(struct page *page)
 static bool tbv_send_segments_zcopy_safe(struct tbv_send_segment *segs,
 					 int nsegs, u32 total_len)
 {
+	struct tbv_dma_cursor cur = {};
 	u32 offset = 0;
 
 	while (offset < total_len) {
@@ -4635,7 +4650,8 @@ static bool tbv_send_segments_zcopy_safe(struct tbv_send_segment *segs,
 
 				ret = tbv_umem_dma_from_addr(seg->mr,
 							     seg->addr + seg_off,
-							     remaining, &dma, &len);
+							     remaining, &dma, &len,
+							     &cur);
 				if (ret || !len)
 					return false;
 				offset += len;
@@ -7198,14 +7214,16 @@ static int tbv_umem_page_from_addr(struct tbv_mr *mr, u64 addr, u32 max_len,
  * of GPU device pages).
  */
 static int tbv_umem_dma_from_addr(struct tbv_mr *mr, u64 addr, u32 max_len,
-				  dma_addr_t *dma_out, u32 *len_out)
+				  dma_addr_t *dma_out, u32 *len_out,
+				  struct tbv_dma_cursor *cur)
 {
 	struct ib_umem_dmabuf *udb;
 	struct sg_table *sgt;
 	struct scatterlist *sg;
 	size_t offset;
+	size_t base = 0;
 	u64 end, mr_end;
-	unsigned int i;
+	unsigned int i = 0;
 
 	if (!mr->dmabuf || !mr->umem || !max_len)
 		return -EINVAL;
@@ -7221,15 +7239,27 @@ static int tbv_umem_dma_from_addr(struct tbv_mr *mr, u64 addr, u32 max_len,
 		return -EFAULT;
 
 	offset = ib_umem_offset(mr->umem) + addr - mr->start;
-	for_each_sgtable_dma_sg(sgt, sg, i) {
+	sg = sgt->sgl;
+	if (cur && cur->mr == mr && cur->sg && offset >= cur->base) {
+		sg = cur->sg;
+		i = cur->idx;
+		base = cur->base;
+	}
+	for (; sg && i < sgt->nents; i++, sg = sg_next(sg)) {
 		unsigned int dlen = sg_dma_len(sg);
 
-		if (offset >= dlen) {
-			offset -= dlen;
+		if (offset >= base + dlen) {
+			base += dlen;
 			continue;
 		}
-		*dma_out = sg_dma_address(sg) + offset;
-		*len_out = min_t(u32, (u32)(dlen - offset), max_len);
+		*dma_out = sg_dma_address(sg) + (offset - base);
+		*len_out = min_t(u32, (u32)(base + dlen - offset), max_len);
+		if (cur) {
+			cur->mr = mr;
+			cur->sg = sg;
+			cur->idx = i;
+			cur->base = base;
+		}
 		return 0;
 	}
 	return -EFAULT;
