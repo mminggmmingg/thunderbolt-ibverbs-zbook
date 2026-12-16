@@ -868,6 +868,12 @@ int tbv_path_send_page_stream(struct tbv_path *path,
 			      tbv_path_tx_done_fn meta_done,
 			      void *meta_done_ctx,
 			      tbv_path_next_page_fn next, void *next_ctx);
+int tbv_path_send_page_stream_multi(struct tbv_path **paths, u32 npaths,
+				    const struct tbv_native_data_header *hdr,
+				    u32 total_length, unsigned int flags,
+				    tbv_path_tx_done_fn meta_done,
+				    void *meta_done_ctx,
+				    tbv_path_next_page_fn next, void *next_ctx);
 void tbv_path_kick_tx(struct tbv_path *path);
 typedef void (*tbv_path_eth_hdr_fn)(void *hdr_ctx, u32 offset, u32 len,
 				    bool last, u8 *hdr);

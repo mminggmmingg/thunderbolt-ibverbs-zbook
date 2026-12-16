@@ -1255,7 +1255,8 @@ static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
 				    !hdr.length ||
 				    (hdr.flags & ~(TBV_NATIVE_DATA_F_LAST |
 						   TBV_NATIVE_DATA_F_SOLICITED |
-						   TBV_NATIVE_DATA_F_RAW_STREAM))) {
+						   TBV_NATIVE_DATA_F_RAW_STREAM |
+						   TBV_NATIVE_DATA_F_RAW_STRIPED))) {
 					atomic64_inc(&state->data_rx_bad_frame);
 				} else {
 					return_rx_credits = 1;
@@ -2860,13 +2861,24 @@ int tbv_path_send_owned_list_reserved(struct tbv_path *path,
 						  packet_count, send_flags);
 }
 
-int tbv_path_send_page_stream(struct tbv_path *path,
-			      const struct tbv_native_data_header *hdr,
-			      u32 total_length, unsigned int send_flags,
-			      tbv_path_tx_done_fn meta_done,
-			      void *meta_done_ctx,
-			      tbv_path_next_page_fn next, void *next_ctx)
+/*
+ * Sends one message as raw (sub-)streams. With more than one path (lanes to
+ * the same peer, 2026-12-16), sub-stream j goes to paths[j % npaths], every
+ * header carries TBV_NATIVE_DATA_F_RAW_STRIPED and the receiver places the
+ * fragments wherever they arrive: one ring is one CPU's frame handling on
+ * each end, so a large dma-buf SEND is CPU-bound on one ring when the GPU
+ * holds the SoC's power (Gufo TP prefill, 12-16: 3.7 vs 4.9 GHz, 20 MiB in
+ * 7.8 instead of 5.6 ms). Striping needs sub-streams and a peer with
+ * TBV_NATIVE_WIRE_CAP_RAW_STRIPE on every path; otherwise paths[0] alone.
+ */
+int tbv_path_send_page_stream_multi(struct tbv_path **paths, u32 npaths,
+				    const struct tbv_native_data_header *hdr,
+				    u32 total_length, unsigned int send_flags,
+				    tbv_path_tx_done_fn meta_done,
+				    void *meta_done_ctx,
+				    tbv_path_next_page_fn next, void *next_ctx)
 {
+	struct tbv_path *path = npaths ? paths[0] : NULL;
 	struct device *dma_dev;
 	LIST_HEAD(packets);
 	u32 prepared = 0;
@@ -2877,6 +2889,8 @@ int tbv_path_send_page_stream(struct tbv_path *path,
 	u8 *hdr_buf;
 	u32 sub_max;
 	u32 enqueued = 0;
+	u32 sub_index = 0;
+	bool striped = false;
 	int ret;
 
 	if (!path || !hdr || !next || !total_length) {
@@ -2931,6 +2945,30 @@ int tbv_path_send_page_stream(struct tbv_path *path,
 					   TBV_PATH_RAW_SUB_FRAMES) :
 				   TBV_PATH_RAW_SUB_FRAMES;
 	}
+	if (sub_max != U32_MAX && npaths > 1) {
+		const u32 need = TBV_NATIVE_WIRE_CAP_RAW_SUB |
+				 TBV_NATIVE_WIRE_CAP_RAW_STRIPE;
+		u32 i;
+
+		striped = true;
+		for (i = 0; i < npaths; i++) {
+			struct tbv_path *p = paths[i];
+			u32 window;
+
+			if (!p || !p->tx_ring || !p->rail ||
+			    (READ_ONCE(p->rail->remote_caps) & need) != need) {
+				striped = false;
+				break;
+			}
+			window = READ_ONCE(p->tx_remote_data_credit_max);
+			if (window)
+				sub_max = min_t(u32, sub_max,
+						clamp_t(u32, window / 2, 16,
+							TBV_PATH_RAW_SUB_FRAMES));
+		}
+	}
+	if (!striped)
+		npaths = 1;
 	/* Only sub-streams to a RAW_SUB peer may exceed MAX_MSG_SIZE. */
 	if (sub_max == U32_MAX && total_length > TBV_NATIVE_DATA_MAX_MSG_SIZE) {
 		ret = -EMSGSIZE;
@@ -2941,6 +2979,10 @@ int tbv_path_send_page_stream(struct tbv_path *path,
 		struct tbv_tx_packet *head;
 		u32 sub_start = prepared;
 		u32 sub_frames = 0;
+
+		/* This sub-stream's lane. */
+		path = paths[sub_index++ % npaths];
+		dma_dev = tb_ring_dma_device(path->tx_ring);
 
 		hdr_buf = kzalloc(TBV_NATIVE_DATA_HDR_SIZE, GFP_KERNEL);
 		if (!hdr_buf) {
@@ -3033,6 +3075,8 @@ int tbv_path_send_page_stream(struct tbv_path *path,
 			stream_hdr.flags &= ~(TBV_NATIVE_DATA_F_LAST |
 					      TBV_NATIVE_DATA_F_SOLICITED);
 		stream_hdr.flags |= TBV_NATIVE_DATA_F_RAW_STREAM;
+		if (striped)
+			stream_hdr.flags |= TBV_NATIVE_DATA_F_RAW_STRIPED;
 		ret = tbv_native_data_build_header(hdr_buf,
 						   TBV_NATIVE_DATA_HDR_SIZE,
 						   &stream_hdr);
@@ -3085,6 +3129,18 @@ err_meta_done:
 	if (meta_done)
 		meta_done(meta_done_ctx, ret);
 	return ret;
+}
+
+int tbv_path_send_page_stream(struct tbv_path *path,
+			      const struct tbv_native_data_header *hdr,
+			      u32 total_length, unsigned int send_flags,
+			      tbv_path_tx_done_fn meta_done,
+			      void *meta_done_ctx,
+			      tbv_path_next_page_fn next, void *next_ctx)
+{
+	return tbv_path_send_page_stream_multi(&path, 1, hdr, total_length,
+					       send_flags, meta_done,
+					       meta_done_ctx, next, next_ctx);
 }
 
 static bool tbv_path_packet_matches(const struct tbv_tx_packet *packet,

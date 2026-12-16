@@ -57,6 +57,14 @@ enum tbv_native_data_flag {
 	 */
 	TBV_NATIVE_DATA_F_CREDIT_CUM = 1u << 3,
 	/*
+	 * Raw (sub-)stream header only (2026-12-16): the message's sub-streams
+	 * go over several lanes, so they may arrive out of order. The receiver
+	 * places each 4096 B fragment at its offset and completes the message
+	 * once every byte arrived. Sent only to a peer that advertised
+	 * TBV_NATIVE_WIRE_CAP_RAW_STRIPE.
+	 */
+	TBV_NATIVE_DATA_F_RAW_STRIPED = 1u << 4,
+	/*
 	 * Receiver-internal only, never on the wire (2026-12-16): set by the
 	 * path layer on a SEND/WRITE fragment it cut out of a raw page stream
 	 * (dma-buf SEND/WRITE). Such fragments are 4096 B and arrive in order

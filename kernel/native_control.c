@@ -36,6 +36,7 @@ static u32 tbv_native_control_caps(const struct tbv_state *state,
 		caps |= TBV_NATIVE_WIRE_CAP_ETH;
 	caps |= TBV_NATIVE_WIRE_CAP_CREDIT_CUM;
 	caps |= TBV_NATIVE_WIRE_CAP_RAW_SUB;
+	caps |= TBV_NATIVE_WIRE_CAP_RAW_STRIPE;
 
 	return caps;
 }

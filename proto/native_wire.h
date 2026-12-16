@@ -59,6 +59,8 @@ enum tbv_native_wire_cap {
 	 * TBV_NATIVE_DATA_MAX_RAW_MSG_SIZE.
 	 */
 	TBV_NATIVE_WIRE_CAP_RAW_SUB = 1u << 5,
+	/* Peer places raw SEND sub-streams that arrive over several lanes. */
+	TBV_NATIVE_WIRE_CAP_RAW_STRIPE = 1u << 6,
 };
 
 enum tbv_native_wire_path_flag {
