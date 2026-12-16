@@ -125,6 +125,12 @@ module_param(zcopy_min_bytes, uint, 0644);
  * counter without entering the kernel, so only a caller that enters the
  * kernel while it waits (ibv_cmd_poll_cq) gets this; others are unchanged.
  */
+/* DIAGNOSTIC (12-16, exp/msgtrace-1216): log one line per SEND of at least
+ * this many bytes, on both ends (0 = off). */
+static uint msgtrace_min_bytes = 8u << 20;
+module_param(msgtrace_min_bytes, uint, 0644);
+MODULE_PARM_DESC(msgtrace_min_bytes,
+		 "Diagnostic: log post/TX/ACK and RX timings of SENDs >= this many bytes (0 = off)");
 static bool busy_poll_cq = true;
 module_param(busy_poll_cq, bool, 0644);
 MODULE_PARM_DESC(busy_poll_cq,
@@ -368,6 +374,9 @@ struct tbv_rx_message {
 	bool active;
 	bool with_imm;
 	bool solicited;
+	/* msgtrace (diagnostic) */
+	u64 mt_first_ns, mt_prev_ns;
+	u32 mt_frags, mt_gaps, mt_maxgap_ns;
 };
 
 struct tbv_rx_write {
@@ -630,6 +639,9 @@ struct tbv_send_ctx {
 	u32 apple_window_frames;
 	struct delayed_work apple_complete_work;
 	int apple_complete_status;
+	/* msgtrace (diagnostic) */
+	u64 mt_post_ns, mt_post_end_ns, mt_txdone_ns, mt_ack_ns;
+	u64 mt_stalls0, mt_stalls;
 };
 
 struct tbv_read_ctx {
@@ -1595,6 +1607,8 @@ static bool tbv_qp_complete_send_ordered(struct tbv_qp *tqp, u32 psn,
 			*matched_out = send;
 		if (!send->ready) {
 			send->ready = true;
+			if (send->mt_post_ns && !send->mt_ack_ns)
+				send->mt_ack_ns = ktime_get_ns();
 			send->completion_status = status;
 			send->retrying = false;
 			send->rnr_waiting = false;
@@ -3338,6 +3352,21 @@ static bool tbv_send_complete(struct tbv_send_ctx *send, int status)
 		send->apple_window_acquired = false;
 	}
 
+	if (send->mt_post_ns) {
+		const u64 t0 = send->mt_post_ns;
+		const u64 now = ktime_get_ns();
+
+		pr_info("tbv msgtrace tx qp=0x%x psn=%u op=%u bytes=%u post_us=%llu txdone_us=%lld ack_us=%lld done_us=%llu stalls=%lld retries=%u status=%d\n",
+			tqp->base.qp_num, send->psn, send->opcode,
+			send->total_len,
+			(send->mt_post_end_ns - t0) / 1000,
+			send->mt_txdone_ns ? (s64)(send->mt_txdone_ns - t0) / 1000 : -1LL,
+			send->mt_ack_ns ? (s64)(send->mt_ack_ns - t0) / 1000 : -1LL,
+			(now - t0) / 1000,
+			send->mt_txdone_ns ? (s64)(send->mt_stalls - send->mt_stalls0) : -1LL,
+			send->retries, status);
+	}
+
 	if (send->signaled) {
 		struct tbv_cq *send_cq =
 			container_of(tqp->base.send_cq, struct tbv_cq, base);
@@ -3556,6 +3585,12 @@ static void tbv_send_tx_done(void *ctx, int status)
 
 		spin_lock_irqsave(&tqp->lock, flags);
 		tx_drained = atomic_dec_and_test(&send->tx_pending);
+		if (tx_drained && send->mt_post_ns && !send->mt_txdone_ns) {
+			send->mt_txdone_ns = ktime_get_ns();
+			if (tqp->rail)
+				send->mt_stalls = atomic64_read(
+					&tqp->rail->path.data_tx_credit_stalls);
+		}
 		if (tx_drained) {
 			send->retrying = false;
 			if (!status && send->pending && !send->rnr_waiting) {
@@ -4861,10 +4896,19 @@ static int tbv_native_send_ctx_post_frames(struct tbv_send_ctx *ctx,
 		tbv_send_ctx_get(ctx);
 		atomic_inc(&ctx->tx_pending);
 		atomic64_inc(&tqp->owner->data_wr_path_send);
+		if (reason == TBV_SEND_POST_INITIAL &&
+		    READ_ONCE(msgtrace_min_bytes) &&
+		    ctx->total_len >= READ_ONCE(msgtrace_min_bytes)) {
+			ctx->mt_post_ns = ktime_get_ns();
+			ctx->mt_stalls0 =
+				atomic64_read(&path->data_tx_credit_stalls);
+		}
 		ret = tbv_path_send_page_stream(path, &hdr, ctx->total_len, 0,
 						tbv_send_tx_done, ctx,
 						tbv_send_page_stream_next,
 						stream);
+		if (ctx->mt_post_ns && !ctx->mt_post_end_ns)
+			ctx->mt_post_end_ns = ktime_get_ns();
 		tbv_release_path_refs(&path, 1);
 		tbv_send_page_stream_put(stream);
 		if (ret) {
@@ -7657,6 +7701,13 @@ static void tbv_rx_finish_send(struct tbv_state *state, struct tbv_qp *tqp,
 		cq_error = true;
 	}
 
+	if (msg->mt_first_ns)
+		pr_info("tbv msgtrace rx qp=0x%x psn=%u bytes=%u dur_us=%llu frags=%u gaps100us=%u maxgap_us=%u\n",
+			tqp->base.qp_num, psn, msg->total_len,
+			(ktime_get_ns() - msg->mt_first_ns) / 1000,
+			msg->mt_frags, msg->mt_gaps,
+			msg->mt_maxgap_ns / 1000);
+
 	if (msg->status != IB_WC_SUCCESS || cq_error)
 		tbv_rx_record_send_error(state, "completion", tqp, src_qp, psn,
 					 msg->status, cq_error, msg->total_len,
@@ -8633,6 +8684,21 @@ static void tbv_rx_handle_send_fragment(struct tbv_state *state,
 	}
 
 	tbv_rx_note_active_path(msg, rx_path, copy_offset, copy_len);
+	if (READ_ONCE(msgtrace_min_bytes) &&
+	    msg->total_len >= READ_ONCE(msgtrace_min_bytes)) {
+		const u64 now = ktime_get_ns();
+
+		if (!msg->mt_first_ns) {
+			msg->mt_first_ns = now;
+		} else if (now - msg->mt_prev_ns > 100000) {
+			msg->mt_gaps++;
+			msg->mt_maxgap_ns = max_t(u32, msg->mt_maxgap_ns,
+						  min_t(u64, now - msg->mt_prev_ns,
+							U32_MAX));
+		}
+		msg->mt_prev_ns = now;
+		msg->mt_frags++;
+	}
 	if (tbv_rx_copy_to_wqe(state, &msg->wqe, copy_offset, copy_payload,
 			       copy_len, &msg->delivered))
 		msg->status = IB_WC_LOC_PROT_ERR;
