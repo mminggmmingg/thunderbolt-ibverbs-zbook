@@ -11,6 +11,13 @@
 #define TBV_NATIVE_DATA_MAX_PAYLOAD \
 	(TBV_NATIVE_DATA_FRAME_SIZE - TBV_NATIVE_DATA_HDR_SIZE)
 #define TBV_NATIVE_DATA_MAX_MSG_SIZE	(16u * 1024u * 1024u)
+/*
+ * A dma-buf SEND/WRITE goes as raw sub-streams of at most 2 MiB each
+ * (2026-12-16), so its message may exceed MAX_MSG_SIZE up to this, to a peer
+ * that advertised TBV_NATIVE_WIRE_CAP_RAW_SUB. Every other message (copied
+ * frames, READ) keeps MAX_MSG_SIZE.
+ */
+#define TBV_NATIVE_DATA_MAX_RAW_MSG_SIZE	(64u * 1024u * 1024u)
 #define TBV_NATIVE_DATA_CREDIT_BATCH	32u
 #define TBV_NATIVE_DATA_MAX_FRAGS \
 	((TBV_NATIVE_DATA_MAX_MSG_SIZE + TBV_NATIVE_DATA_MAX_PAYLOAD - 1u) / \
@@ -51,9 +58,10 @@ enum tbv_native_data_flag {
 	TBV_NATIVE_DATA_F_CREDIT_CUM = 1u << 3,
 	/*
 	 * Receiver-internal only, never on the wire (2026-12-16): set by the
-	 * path layer on a SEND/SEND_IMM fragment it cut out of a raw page
-	 * stream (dma-buf SEND). Such fragments are 4096 B, arrive in order on
-	 * one path, and take the in-order receive branch. A wire frame that
+	 * path layer on a SEND/WRITE fragment it cut out of a raw page stream
+	 * (dma-buf SEND/WRITE). Such fragments are 4096 B and arrive in order
+	 * on one path: SEND takes its in-order receive branch, and both accept
+	 * a message up to TBV_NATIVE_DATA_MAX_RAW_MSG_SIZE. A wire frame that
 	 * carries this bit is a bad header.
 	 */
 	TBV_NATIVE_DATA_F_INT_RAW = 1u << 7,

@@ -1088,9 +1088,15 @@ static void tbv_path_rx_raw_payload(struct tbv_path *path,
 		return;
 	}
 
-	/* dma-buf SEND: tell the SEND handler this fragment is raw (4096 B, in order). */
+	/*
+	 * Tell the SEND/WRITE handlers this fragment came from a raw stream:
+	 * SEND takes it in order (4096 B frames), and both accept a raw
+	 * message up to TBV_NATIVE_DATA_MAX_RAW_MSG_SIZE.
+	 */
 	if (hdr.opcode == TBV_NATIVE_DATA_OP_SEND ||
-	    hdr.opcode == TBV_NATIVE_DATA_OP_SEND_IMM)
+	    hdr.opcode == TBV_NATIVE_DATA_OP_SEND_IMM ||
+	    hdr.opcode == TBV_NATIVE_DATA_OP_RDMA_WRITE ||
+	    hdr.opcode == TBV_NATIVE_DATA_OP_RDMA_WRITE_IMM)
 		hdr.flags |= TBV_NATIVE_DATA_F_INT_RAW;
 
 	if (len == path->rx_raw_remaining)
@@ -2844,7 +2850,7 @@ int tbv_path_send_page_stream(struct tbv_path *path,
 		ret = -EINVAL;
 		goto err_meta_done;
 	}
-	if (total_length > TBV_NATIVE_DATA_MAX_MSG_SIZE) {
+	if (total_length > TBV_NATIVE_DATA_MAX_RAW_MSG_SIZE) {
 		ret = -EMSGSIZE;
 		goto err_meta_done;
 	}
@@ -2887,6 +2893,11 @@ int tbv_path_send_page_stream(struct tbv_path *path,
 		sub_max = window ? clamp_t(u32, window / 2, 16,
 					   TBV_PATH_RAW_SUB_FRAMES) :
 				   TBV_PATH_RAW_SUB_FRAMES;
+	}
+	/* Only sub-streams to a RAW_SUB peer may exceed MAX_MSG_SIZE. */
+	if (sub_max == U32_MAX && total_length > TBV_NATIVE_DATA_MAX_MSG_SIZE) {
+		ret = -EMSGSIZE;
+		goto err_meta_done;
 	}
 
 	while (prepared < total_length) {

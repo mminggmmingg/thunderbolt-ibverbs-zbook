@@ -4120,6 +4120,21 @@ static int tbv_prepare_send_segments(struct tbv_qp *tqp,
 	int nsegs = 0;
 	int ret = 0;
 	int i;
+	/*
+	 * A dma-buf SEND/WRITE goes as raw sub-streams, which carry up to
+	 * TBV_NATIVE_DATA_MAX_RAW_MSG_SIZE (the path refuses it for a peer
+	 * without TBV_NATIVE_WIRE_CAP_RAW_SUB). Anything else: max_msg_size.
+	 */
+	const u32 limit = tbv_qp_max_msg_size(tqp);
+	const bool raw_op = !tbv_qp_uses_apple_transport(tqp) &&
+			    (wr->opcode == IB_WR_SEND ||
+			     wr->opcode == IB_WR_SEND_WITH_IMM ||
+			     wr->opcode == IB_WR_RDMA_WRITE ||
+			     wr->opcode == IB_WR_RDMA_WRITE_WITH_IMM);
+	const u32 hard_limit = raw_op ? max_t(u32, limit,
+					      TBV_NATIVE_DATA_MAX_RAW_MSG_SIZE) :
+				       limit;
+	bool all_dmabuf = true;
 
 	if (wr->send_flags & IB_SEND_INLINE)
 		return -EOPNOTSUPP;
@@ -4137,7 +4152,7 @@ static int tbv_prepare_send_segments(struct tbv_qp *tqp,
 		if (!sge->length)
 			continue;
 		if (check_add_overflow(total, sge->length, &total) ||
-		    total > tbv_qp_max_msg_size(tqp)) {
+		    total > hard_limit) {
 			ret = -EMSGSIZE;
 			goto err_release;
 		}
@@ -4163,10 +4178,16 @@ static int tbv_prepare_send_segments(struct tbv_qp *tqp,
 			goto err_release;
 		}
 
+		if (!mr->dmabuf)
+			all_dmabuf = false;
 		segs[nsegs].mr = mr;
 		segs[nsegs].addr = sge->addr;
 		segs[nsegs].length = sge->length;
 		nsegs++;
+	}
+	if (total > limit && !all_dmabuf) {
+		ret = -EMSGSIZE;
+		goto err_release;
 	}
 
 	*nsegs_out = nsegs;
@@ -8346,7 +8367,8 @@ static void tbv_rx_handle_send_fragment(struct tbv_state *state,
 	    check_add_overflow((u64)hdr->frag_offset, (u64)hdr->length,
 			       &frag_end64) ||
 	    frag_end64 > total_len ||
-	    total_len > TBV_NATIVE_DATA_MAX_MSG_SIZE ||
+	    total_len > (raw ? TBV_NATIVE_DATA_MAX_RAW_MSG_SIZE :
+			       TBV_NATIVE_DATA_MAX_MSG_SIZE) ||
 	    (!last && !hdr->length) ||
 	    (hdr->flags & ~(TBV_NATIVE_DATA_F_LAST |
 			    TBV_NATIVE_DATA_F_SOLICITED |
@@ -8660,6 +8682,10 @@ static void tbv_rx_handle_rdma_write_fragment(struct tbv_state *state,
 	u32 offset = hdr->frag_offset;
 	u32 copy_offset = offset;
 	u32 total_len = with_imm ? 0 : hdr->imm_data;
+	/* Raw (dma-buf) writes may exceed MAX_MSG_SIZE (path layer flag). */
+	const u32 max_len = (hdr->flags & TBV_NATIVE_DATA_F_INT_RAW) ?
+			    TBV_NATIVE_DATA_MAX_RAW_MSG_SIZE :
+			    TBV_NATIVE_DATA_MAX_MSG_SIZE;
 	u64 frag_end;
 	u64 copy_addr;
 	u32 psn = hdr->psn & TBV_PSN_MASK;
@@ -8667,12 +8693,13 @@ static void tbv_rx_handle_rdma_write_fragment(struct tbv_state *state,
 	int ret;
 
 	if ((hdr->flags & ~(TBV_NATIVE_DATA_F_LAST |
-			    TBV_NATIVE_DATA_F_SOLICITED)) ||
+			    TBV_NATIVE_DATA_F_SOLICITED |
+			    TBV_NATIVE_DATA_F_INT_RAW)) ||
 	    check_add_overflow((u64)hdr->frag_offset, (u64)hdr->length,
 			       &frag_end) ||
-	    frag_end > TBV_NATIVE_DATA_MAX_MSG_SIZE ||
+	    frag_end > max_len ||
 	    (!with_imm && (!total_len ||
-			   total_len > TBV_NATIVE_DATA_MAX_MSG_SIZE ||
+			   total_len > max_len ||
 			   frag_end > total_len ||
 			   last != (frag_end == total_len))) ||
 	    (!last && !hdr->length) ||

@@ -54,7 +54,9 @@ enum tbv_native_wire_cap {
 	/*
 	 * Peer places a raw stream's payload at the stream header's frag_offset
 	 * (2026-12-16), so a sender may cut one message into several raw
-	 * streams. An older peer would place every stream at offset 0.
+	 * streams. An older peer would place every stream at offset 0. Such a
+	 * peer also accepts raw (dma-buf) SEND/WRITE messages up to
+	 * TBV_NATIVE_DATA_MAX_RAW_MSG_SIZE.
 	 */
 	TBV_NATIVE_WIRE_CAP_RAW_SUB = 1u << 5,
 };
