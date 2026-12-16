@@ -692,6 +692,18 @@ struct tbv_read_req_work {
 	struct tbv_native_data_header hdr;
 };
 
+/*
+ * Where the last dma-buf lookup of one stream landed (2026-12-16): the
+ * chunks of a WR go in order, so the next lookup continues from here
+ * instead of walking the sg table from its head for every 4 KiB chunk.
+ */
+struct tbv_dma_cursor {
+	const struct tbv_mr *mr;
+	struct scatterlist *sg;
+	unsigned int idx;
+	size_t base;	/* byte offset of sg within the umem's DMA ranges */
+};
+
 struct tbv_send_page_stream {
 	struct tbv_send_segment segs[TBV_IBDEV_MAX_SGE];
 	struct tbv_send_ctx *send;
@@ -736,17 +748,6 @@ static int tbv_send_read_response_ctx(struct tbv_read_resp_ctx *ctx);
 static int tbv_umem_page_from_addr(struct tbv_mr *mr, u64 addr, u32 max_len,
 				   struct page **page_out,
 				   u32 *page_off_out, u32 *len_out);
-/*
- * Where the last dma-buf lookup of one stream landed (2026-12-16): the
- * chunks of a WR go in order, so the next lookup continues from here
- * instead of walking the sg table from its head for every 4 KiB chunk.
- */
-struct tbv_dma_cursor {
-	const struct tbv_mr *mr;
-	struct scatterlist *sg;
-	unsigned int idx;
-	size_t base;	/* byte offset of sg within the umem's DMA ranges */
-};
 /* Layer2: dma-buf(GPU) MR 의 NHI-매핑 sgt 에서 dma_addr 직접 얻기(dma_map 불필요). */
 static int tbv_umem_dma_from_addr(struct tbv_mr *mr, u64 addr, u32 max_len,
 				  dma_addr_t *dma_out, u32 *len_out,
