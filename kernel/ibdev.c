@@ -507,6 +507,13 @@ struct tbv_qp {
 	refcount_t refs;
 	struct completion refs_zero;
 	struct list_head pending_sends;
+	/*
+	 * Native sends taken off pending_sends, in order, waiting for their
+	 * completion (CQE). Only one caller at a time delivers them
+	 * (delivering_sends), so completions keep the order of the send
+	 * queue even when ACKs are handled on several CPUs (2026-12-18).
+	 */
+	struct list_head deliver_sends;
 	struct list_head pending_reads;
 	struct list_head pending_read_resps;
 	struct list_head apple_sq;
@@ -556,6 +563,7 @@ struct tbv_qp {
 	bool rx_rnr_active;
 	bool closing;
 	bool timeout_work_armed;
+	bool delivering_sends;
 	bool apple_tunnel_active;
 	/*
 	 * Apple FA57 frames carry no message sequence. When a message-start
@@ -678,6 +686,7 @@ struct tbv_send_ctx {
 	bool apple_window_acquired;
 	bool apple_window_wr_acquired;
 	bool apple_sq_counted;
+	bool cancel_on_deliver;
 	u32 apple_window_frames;
 	struct delayed_work apple_complete_work;
 	int apple_complete_status;
@@ -1649,8 +1658,23 @@ static bool tbv_qp_unqueue_send(struct tbv_qp *tqp, struct tbv_send_ctx *send)
 	return found;
 }
 
+/*
+ * What a drain took off pending_sends (2026-12-18), counted under tqp->lock:
+ * native drains put the sends on tqp->deliver_sends, where another CPU may
+ * already be delivering them, so callers update counters and the QP state
+ * from this note instead of walking the sends afterwards.
+ */
+struct tbv_drain_note {
+	bool cancel;	/* in: cancel the send's packets before its CQE */
+	u32 drained;
+	u32 errors;
+	u32 rnr_exhausted;
+	u32 timed_out;
+};
+
 static void tbv_qp_drain_ready_sends_locked(struct tbv_qp *tqp,
-					    struct list_head *complete)
+					    struct list_head *complete,
+					    struct tbv_drain_note *note)
 {
 	struct tbv_send_ctx *send;
 
@@ -1664,12 +1688,24 @@ static void tbv_qp_drain_ready_sends_locked(struct tbv_qp *tqp,
 		send->retrying = false;
 		send->rnr_waiting = false;
 		tbv_qp_release_sendq_counted_locked(tqp, &send->sq_counted);
+		if (!note)
+			continue;
+		if (note->cancel)
+			send->cancel_on_deliver = true;
+		note->drained++;
+		if (send->completion_status)
+			note->errors++;
+		if (send->completion_status == -EAGAIN)
+			note->rnr_exhausted++;
+		else if (send->completion_status == -ETIMEDOUT)
+			note->timed_out++;
 	}
 }
 
 static bool tbv_qp_complete_send_ordered(struct tbv_qp *tqp, u32 psn,
 					 int status, struct list_head *complete,
-					 struct tbv_send_ctx **matched_out)
+					 struct tbv_send_ctx **matched_out,
+					 struct tbv_drain_note *note)
 {
 	struct tbv_send_ctx *send;
 	unsigned long flags;
@@ -1699,7 +1735,7 @@ static bool tbv_qp_complete_send_ordered(struct tbv_qp *tqp, u32 psn,
 		return false;
 	}
 
-	tbv_qp_drain_ready_sends_locked(tqp, complete);
+	tbv_qp_drain_ready_sends_locked(tqp, complete, note);
 	spin_unlock_irqrestore(&tqp->lock, flags);
 	return true;
 }
@@ -1770,7 +1806,8 @@ static bool tbv_qp_complete_read_ordered(struct tbv_qp *tqp,
 
 static bool tbv_qp_note_rnr_ack(struct tbv_qp *tqp, u32 psn,
 				struct list_head *complete,
-				struct tbv_send_ctx **matched_out)
+				struct tbv_send_ctx **matched_out,
+				struct tbv_drain_note *note)
 {
 	struct tbv_send_ctx *send, *tmp;
 	unsigned long flags;
@@ -1797,7 +1834,7 @@ static bool tbv_qp_note_rnr_ack(struct tbv_qp *tqp, u32 psn,
 				send->retrying = false;
 				send->rnr_waiting = false;
 			}
-			tbv_qp_drain_ready_sends_locked(tqp, complete);
+			tbv_qp_drain_ready_sends_locked(tqp, complete, note);
 			break;
 		}
 
@@ -1915,7 +1952,9 @@ static void tbv_qp_cancel_read_resps(struct tbv_qp *tqp, struct list_head *flush
 	spin_unlock_irqrestore(&tqp->lock, flags);
 }
 
-static void tbv_qp_flush_sends(struct tbv_qp *tqp, struct list_head *flush)
+static void tbv_qp_deliver_sends(struct tbv_qp *tqp);
+
+static void tbv_qp_flush_sends(struct tbv_qp *tqp)
 {
 	struct tbv_send_ctx *send;
 	unsigned long flags;
@@ -1929,10 +1968,12 @@ static void tbv_qp_flush_sends(struct tbv_qp *tqp, struct list_head *flush)
 		send->pending = false;
 		send->retrying = false;
 		send->rnr_waiting = false;
+		send->cancel_on_deliver = true;
 		tbv_qp_release_sendq_counted_locked(tqp, &send->sq_counted);
 	}
-	list_splice_init(&tqp->pending_sends, flush);
+	list_splice_tail_init(&tqp->pending_sends, &tqp->deliver_sends);
 	spin_unlock_irqrestore(&tqp->lock, flags);
+	tbv_qp_deliver_sends(tqp);
 }
 
 static void tbv_qp_flush_reads(struct tbv_qp *tqp, struct list_head *flush)
@@ -2914,6 +2955,7 @@ static int tbv_create_qp(struct ib_qp *qp, struct ib_qp_init_attr *init_attr,
 	atomic_set(&tqp->apple_tx_inflight_frames, 0);
 	init_completion(&tqp->refs_zero);
 	INIT_LIST_HEAD(&tqp->pending_sends);
+	INIT_LIST_HEAD(&tqp->deliver_sends);
 	INIT_LIST_HEAD(&tqp->pending_reads);
 	INIT_LIST_HEAD(&tqp->pending_read_resps);
 	INIT_LIST_HEAD(&tqp->apple_sq);
@@ -2987,17 +3029,7 @@ static int tbv_destroy_qp(struct ib_qp *qp, struct ib_udata *udata)
 	spin_unlock_irqrestore(&tqp->lock, flags);
 
 	tbv_qp_flush_apple_sq(tqp);
-	tbv_qp_flush_sends(tqp, &flush);
-	while (!list_empty(&flush)) {
-		struct tbv_send_ctx *send =
-			list_first_entry(&flush, struct tbv_send_ctx, node);
-		int status = send->completion_status;
-
-		list_del_init(&send->node);
-		tbv_cancel_send_ctx_packets(send);
-		tbv_send_complete(send, status);
-		tbv_send_ctx_put(send);
-	}
+	tbv_qp_flush_sends(tqp);
 
 	tbv_qp_flush_reads(tqp, &flush);
 	while (!list_empty(&flush)) {
@@ -3515,6 +3547,50 @@ static bool tbv_send_complete(struct tbv_send_ctx *send, int status)
 	return true;
 }
 
+/*
+ * Deliver the completions queued on tqp->deliver_sends in queue order
+ * (2026-12-18). Drains move sends there under tqp->lock, so the list is in
+ * send-queue order. The CQE used to be pushed outside the lock by whichever
+ * CPU drained the send: with ACKs handled on two lanes at once, send k+1's
+ * CQE could land before send k's (Gufo "TP exchange send completion is out
+ * of order", 12-16 and 12-17, one slot ahead). Now one caller at a time
+ * pushes; a caller that finds another one delivering leaves its sends to
+ * it (that one loops until the list is empty). Callers keep tqp alive for
+ * the call (lookup reference, a send reference, or the timeout work that
+ * destroy cancels synchronously); every queued send holds its own.
+ */
+static void tbv_qp_deliver_sends(struct tbv_qp *tqp)
+{
+	LIST_HEAD(batch);
+	unsigned long flags;
+
+	spin_lock_irqsave(&tqp->lock, flags);
+	if (tqp->delivering_sends || list_empty(&tqp->deliver_sends)) {
+		spin_unlock_irqrestore(&tqp->lock, flags);
+		return;
+	}
+	tqp->delivering_sends = true;
+	while (!list_empty(&tqp->deliver_sends)) {
+		list_splice_init(&tqp->deliver_sends, &batch);
+		spin_unlock_irqrestore(&tqp->lock, flags);
+
+		while (!list_empty(&batch)) {
+			struct tbv_send_ctx *send =
+				list_first_entry(&batch, struct tbv_send_ctx,
+						 node);
+
+			list_del_init(&send->node);
+			if (send->cancel_on_deliver)
+				tbv_cancel_send_ctx_packets(send);
+			tbv_send_complete(send, send->completion_status);
+			tbv_send_ctx_put(send);
+		}
+		spin_lock_irqsave(&tqp->lock, flags);
+	}
+	tqp->delivering_sends = false;
+	spin_unlock_irqrestore(&tqp->lock, flags);
+}
+
 static bool tbv_send_is_completed(struct tbv_send_ctx *send)
 {
 	unsigned long flags;
@@ -3725,22 +3801,9 @@ static void tbv_send_tx_done(void *ctx, int status)
 		return;
 	}
 
-	{
-		LIST_HEAD(complete);
-		struct tbv_send_ctx *pos;
-
-		if (tbv_qp_complete_send_ordered(tqp, send->psn, status,
-						 &complete, NULL)) {
-			while (!list_empty(&complete)) {
-				pos = list_first_entry(&complete,
-						       struct tbv_send_ctx,
-						       node);
-				list_del_init(&pos->node);
-				tbv_send_complete(pos, pos->completion_status);
-				tbv_send_ctx_put(pos);
-			}
-		}
-	}
+	if (tbv_qp_complete_send_ordered(tqp, send->psn, status,
+					 &tqp->deliver_sends, NULL, NULL))
+		tbv_qp_deliver_sends(tqp);
 	tbv_send_ctx_put(send);
 }
 
@@ -3789,7 +3852,7 @@ static void tbv_apple_complete_ordered_sends(struct tbv_qp *tqp,
 
 static bool tbv_qp_timeout_reap_tx(struct tbv_qp *tqp,
 				   struct list_head *retry_sends,
-				   struct list_head *completed_sends,
+				   struct tbv_drain_note *completed,
 				   struct list_head *timed_out_reads,
 				   unsigned long now,
 				   unsigned long timeout,
@@ -3864,7 +3927,8 @@ static bool tbv_qp_timeout_reap_tx(struct tbv_qp *tqp,
 			}
 			if (tx_failed)
 				*tx_failed = true;
-			tbv_qp_drain_ready_sends_locked(tqp, completed_sends);
+			tbv_qp_drain_ready_sends_locked(tqp, &tqp->deliver_sends,
+							completed);
 			continue;
 		}
 
@@ -3902,7 +3966,8 @@ static bool tbv_qp_timeout_reap_tx(struct tbv_qp *tqp,
 		}
 		if (tx_failed)
 			*tx_failed = true;
-		tbv_qp_drain_ready_sends_locked(tqp, completed_sends);
+		tbv_qp_drain_ready_sends_locked(tqp, &tqp->deliver_sends,
+						completed);
 	}
 	list_for_each_entry_safe(read, read_tmp, &tqp->pending_reads, node) {
 		if (read->ready) {
@@ -4059,7 +4124,7 @@ static void tbv_qp_timeout_work(struct work_struct *work)
 		container_of(to_delayed_work(work), struct tbv_qp,
 			     timeout_work);
 	LIST_HEAD(retry_sends);
-	LIST_HEAD(completed_sends);
+	struct tbv_drain_note completed = { .cancel = true };
 	LIST_HEAD(timed_out_reads);
 	LIST_HEAD(retry_read_resps);
 	LIST_HEAD(drop_read_resps);
@@ -4083,7 +4148,7 @@ static void tbv_qp_timeout_work(struct work_struct *work)
 		return;
 
 	need_resched |= tbv_qp_timeout_reap_tx(tqp, &retry_sends,
-					       &completed_sends,
+					       &completed,
 					       &timed_out_reads, now,
 					       timeout, &tx_timed_out);
 	tx_timed_out |= !list_empty(&timed_out_reads);
@@ -4149,7 +4214,8 @@ static void tbv_qp_timeout_work(struct work_struct *work)
 				send->rnr_waiting = false;
 			}
 			tbv_qp_drain_ready_sends_locked(tqp,
-							&completed_sends);
+							&tqp->deliver_sends,
+							&completed);
 			fatal = true;
 		} else {
 			send->retrying = false;
@@ -4164,21 +4230,12 @@ static void tbv_qp_timeout_work(struct work_struct *work)
 		need_resched = false;
 	}
 
-	while (!list_empty(&completed_sends)) {
-		struct tbv_send_ctx *send =
-			list_first_entry(&completed_sends,
-					 struct tbv_send_ctx, node);
-		int status = send->completion_status;
-
-		list_del_init(&send->node);
-		tbv_cancel_send_ctx_packets(send);
-		if (status == -ETIMEDOUT)
-			atomic64_inc(&tqp->owner->data_wr_timeout);
-		else if (status == -EAGAIN)
-			atomic64_inc(&tqp->owner->data_wr_rnr_retry_exhausted);
-		tbv_send_complete(send, status);
-		tbv_send_ctx_put(send);
-	}
+	if (completed.timed_out)
+		atomic64_add(completed.timed_out, &tqp->owner->data_wr_timeout);
+	if (completed.rnr_exhausted)
+		atomic64_add(completed.rnr_exhausted,
+			     &tqp->owner->data_wr_rnr_retry_exhausted);
+	tbv_qp_deliver_sends(tqp);
 
 	if (tx_timed_out)
 		tbv_qp_mark_error(tqp);
@@ -4486,7 +4543,7 @@ static void tbv_apple_send_tx_done(void *ctx, int status)
 		LIST_HEAD(complete);
 
 		if (tbv_qp_complete_send_ordered(tqp, send->psn, status,
-						 &complete, NULL))
+						 &complete, NULL, NULL))
 			tbv_apple_complete_ordered_sends(tqp, &complete);
 	}
 
@@ -8013,17 +8070,7 @@ static void tbv_qp_flush_error(struct tbv_qp *tqp)
 	wake_up_all(&tqp->apple_tx_wait);
 	tbv_qp_flush_apple_sq(tqp);
 
-	tbv_qp_flush_sends(tqp, &flush);
-	while (!list_empty(&flush)) {
-		struct tbv_send_ctx *send =
-			list_first_entry(&flush, struct tbv_send_ctx, node);
-		int status = send->completion_status;
-
-		list_del_init(&send->node);
-		tbv_cancel_send_ctx_packets(send);
-		tbv_send_complete(send, status);
-		tbv_send_ctx_put(send);
-	}
+	tbv_qp_flush_sends(tqp);
 
 	tbv_qp_flush_reads(tqp, &flush);
 	while (!list_empty(&flush)) {
@@ -9989,30 +10036,31 @@ void tbv_ibdev_rx_native_frame(struct tbv_state *state,
 	}
 
 	if (hdr->opcode == TBV_NATIVE_DATA_OP_SEND_ACK) {
-		LIST_HEAD(acked);
+		struct tbv_drain_note acked = {};
 		struct tbv_send_ctx *matched_send = NULL;
 		int status;
 		bool saw_ack = false;
-		bool completed_ack = false;
-		bool completed_error = false;
 
 		atomic64_inc(&state->data_rx_ack);
 		switch (hdr->imm_data) {
 		case TBV_NATIVE_SEND_ACK_OK:
 			status = 0;
 			saw_ack = tbv_qp_complete_send_ordered(
-				tqp, hdr->psn, status, &acked, &matched_send);
+				tqp, hdr->psn, status, &tqp->deliver_sends,
+				&matched_send, &acked);
 			break;
 		case TBV_NATIVE_SEND_ACK_RNR:
 			status = -EAGAIN;
 			atomic64_inc(&state->data_rx_ack_rnr);
 			saw_ack = tbv_qp_note_rnr_ack(tqp, hdr->psn,
-						      &acked, &matched_send);
+						      &tqp->deliver_sends,
+						      &matched_send, &acked);
 			break;
 		case TBV_NATIVE_SEND_ACK_ERROR:
 			status = -EIO;
 			saw_ack = tbv_qp_complete_send_ordered(
-				tqp, hdr->psn, status, &acked, &matched_send);
+				tqp, hdr->psn, status, &tqp->deliver_sends,
+				&matched_send, &acked);
 			break;
 		default:
 			tbv_rx_bad_header_note(state, rx_path,
@@ -10033,21 +10081,11 @@ void tbv_ibdev_rx_native_frame(struct tbv_state *state,
 			else
 				atomic64_inc(&state->data_rx_ack_miss);
 		}
-		while (!list_empty(&acked)) {
-			struct tbv_send_ctx *send =
-				list_first_entry(&acked, struct tbv_send_ctx,
-						 node);
-
-			list_del_init(&send->node);
-			completed_ack = true;
-			if (send->completion_status)
-				completed_error = true;
-			if (send->completion_status == -EAGAIN)
-				atomic64_inc(&state->data_wr_rnr_retry_exhausted);
-			tbv_send_complete(send, send->completion_status);
-			tbv_send_ctx_put(send);
-		}
-		if (completed_error && completed_ack)
+		if (acked.rnr_exhausted)
+			atomic64_add(acked.rnr_exhausted,
+				     &state->data_wr_rnr_retry_exhausted);
+		tbv_qp_deliver_sends(tqp);
+		if (acked.errors)
 			tbv_qp_mark_error(tqp);
 		tbv_qp_put(tqp);
 		return;
