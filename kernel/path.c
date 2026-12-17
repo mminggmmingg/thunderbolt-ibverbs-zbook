@@ -2969,6 +2969,24 @@ int tbv_path_send_page_stream_multi(struct tbv_path **paths, u32 npaths,
 	}
 	if (!striped)
 		npaths = 1;
+	if (striped) {
+		/*
+		 * 2026-12-17: equal sub-streams, a multiple of npaths of them, and
+		 * the first one on a path that turns with the PSN. With up to
+		 * sub_max frames each, a 32 MiB message (8192 frames, sub_max 384)
+		 * was 22 sub-streams, 6/6/5/5 over four paths, always starting on
+		 * paths[0]. Suspected (not measured): the lighter lanes run ahead
+		 * into the next message, whose fragments the receiver buffers and
+		 * copies twice (12-17 bulk 512 MiB: 6.4 or 2.8-3.9 GB/s, two
+		 * modes). A 1 MiB message, one sub-stream before, now goes over
+		 * all paths as well.
+		 */
+		u32 frames = DIV_ROUND_UP(total_length, max_raw_payload);
+		u32 nsub = roundup(DIV_ROUND_UP(frames, sub_max), npaths);
+
+		sub_max = DIV_ROUND_UP(frames, nsub);
+		sub_index = hdr->psn % npaths;
+	}
 	/* Only sub-streams to a RAW_SUB peer may exceed MAX_MSG_SIZE. */
 	if (sub_max == U32_MAX && total_length > TBV_NATIVE_DATA_MAX_MSG_SIZE) {
 		ret = -EMSGSIZE;
