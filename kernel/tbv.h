@@ -562,6 +562,15 @@ struct tbv_state {
 	atomic64_t data_wr_zcopy;
 	/* dma-buf SENDs striped over more than one link (2026-12-17). */
 	atomic64_t data_wr_stripe_links;
+	/*
+	 * 2026-12-18, first posts only: large dma-buf SENDs striped over two
+	 * or more paths, and those the raw_stripe_links_gate kept on their
+	 * own link because an earlier send was not acknowledged yet.
+	 */
+	atomic64_t data_wr_stripe_lanes;
+	atomic64_t data_wr_stripe_lanes_bytes;
+	atomic64_t data_wr_stripe_gated;
+	atomic64_t data_wr_stripe_gated_bytes;
 	/* dma-buf MRs also mapped for another NHI, and failed attempts. */
 	atomic64_t dmabuf_alt_map;
 	atomic64_t dmabuf_alt_map_fail;

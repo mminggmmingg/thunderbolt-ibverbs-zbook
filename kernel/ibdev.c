@@ -5073,11 +5073,19 @@ static int tbv_native_send_ctx_post_frames(struct tbv_send_ctx *ctx,
 
 			if (stripe) {
 				/* Both cables only with nothing earlier in flight. */
-				const bool all_links =
-					READ_ONCE(raw_stripe_links) &&
-					(!READ_ONCE(raw_stripe_links_gate) ||
-					 tbv_qp_send_nothing_earlier_unacked(tqp,
-									     ctx));
+				bool all_links = READ_ONCE(raw_stripe_links);
+
+				if (all_links &&
+				    READ_ONCE(raw_stripe_links_gate) &&
+				    !tbv_qp_send_nothing_earlier_unacked(tqp,
+									 ctx)) {
+					all_links = false;
+					if (reason == TBV_SEND_POST_INITIAL) {
+						atomic64_inc(&tqp->owner->data_wr_stripe_gated);
+						atomic64_add(ctx->total_len,
+							     &tqp->owner->data_wr_stripe_gated_bytes);
+					}
+				}
 
 				mutex_lock(&tqp->owner->lock);
 				npaths = tbv_collect_native_data_paths_for_qp_locked(
@@ -5088,6 +5096,10 @@ static int tbv_native_send_ctx_post_frames(struct tbv_send_ctx *ctx,
 				if (npaths < 2) {
 					tbv_release_path_refs(paths, npaths);
 					npaths = 0;
+				} else if (reason == TBV_SEND_POST_INITIAL) {
+					atomic64_inc(&tqp->owner->data_wr_stripe_lanes);
+					atomic64_add(ctx->total_len,
+						     &tqp->owner->data_wr_stripe_lanes_bytes);
 				}
 			}
 			if (!npaths) {
@@ -10444,6 +10456,104 @@ static int tbv_dereg_mr(struct ib_mr *ibmr, struct ib_udata *udata)
 	return 0;
 }
 
+/*
+ * Counters readable without root (2026-12-18): RDMA hw_counters of each
+ * device, /sys/class/infiniband/<dev>/hw_counters/<name>. The global
+ * tbv_state counters (hwstats.h, same names as the debugfs summary) are the
+ * same on every device; the path_* counters are those of the device's own
+ * rail (one lane of one link), as on the debugfs peers lines.
+ */
+static const size_t tbv_hw_state_off[] = {
+#define TBV_HWSTAT_STATE(f) offsetof(struct tbv_state, f),
+#include "hwstats.h"
+#undef TBV_HWSTAT_STATE
+};
+
+enum {
+	TBV_HW_PATH_ENQUEUED,
+	TBV_HW_PATH_POSTED,
+	TBV_HW_PATH_COMPLETED,
+	TBV_HW_PATH_DROPPED,
+	TBV_HW_PATH_CREDIT_STALLS,
+	TBV_HW_PATH_CREDIT_RECEIVED,
+	TBV_HW_PATH_TX_CREDITS,
+	TBV_HW_PATH_TX_CREDIT_MAX,
+	TBV_HW_PATH_TX_DATA_QUEUED,
+	TBV_HW_PATH_RX_COMPLETED,
+	TBV_HW_PATH_RAW_CANCEL_KEPT,
+	TBV_HW_PATH_RX_RAW_PENDING,
+	TBV_HW_PATH_N,
+};
+
+static const struct rdma_stat_desc tbv_hw_stat_descs[] = {
+#define TBV_HWSTAT_STATE(f) { .name = #f },
+#include "hwstats.h"
+#undef TBV_HWSTAT_STATE
+	{ .name = "path_data_tx_enqueued" },
+	{ .name = "path_data_tx_posted" },
+	{ .name = "path_data_tx_completed" },
+	{ .name = "path_data_tx_dropped" },
+	{ .name = "path_data_tx_credit_stalls" },
+	{ .name = "path_data_tx_credit_received" },
+	{ .name = "path_tx_credits" },
+	{ .name = "path_tx_credit_max" },
+	{ .name = "path_tx_data_queued" },
+	{ .name = "path_data_rx_completed" },
+	{ .name = "path_tx_raw_cancel_kept" },
+	{ .name = "path_rx_raw_pending" },
+};
+
+static_assert(ARRAY_SIZE(tbv_hw_stat_descs) ==
+	      ARRAY_SIZE(tbv_hw_state_off) + TBV_HW_PATH_N);
+
+static struct rdma_hw_stats *tbv_alloc_hw_device_stats(struct ib_device *ibdev)
+{
+	return rdma_alloc_hw_stats_struct(tbv_hw_stat_descs,
+					  ARRAY_SIZE(tbv_hw_stat_descs),
+					  RDMA_HW_STATS_DEFAULT_LIFESPAN);
+}
+
+static int tbv_get_hw_stats(struct ib_device *ibdev,
+			    struct rdma_hw_stats *stats, u32 port, int index)
+{
+	struct tbv_ibdev *dev = tbv_to_ibdev(ibdev);
+	struct tbv_state *state = dev->state;
+	struct tbv_rail *rail = READ_ONCE(dev->rail);
+	const u32 nstate = ARRAY_SIZE(tbv_hw_state_off);
+	u64 *v = stats->value;
+	u32 i;
+
+	for (i = 0; i < nstate; i++)
+		v[i] = atomic64_read((atomic64_t *)((char *)state +
+						    tbv_hw_state_off[i]));
+	v += nstate;
+	memset(v, 0, TBV_HW_PATH_N * sizeof(*v));
+	if (rail) {
+		struct tbv_path *path = &rail->path;
+
+		v[TBV_HW_PATH_ENQUEUED] = atomic64_read(&path->data_tx_enqueued);
+		v[TBV_HW_PATH_POSTED] = atomic64_read(&path->data_tx_posted);
+		v[TBV_HW_PATH_COMPLETED] =
+			atomic64_read(&path->data_tx_completed);
+		v[TBV_HW_PATH_DROPPED] = atomic64_read(&path->data_tx_dropped);
+		v[TBV_HW_PATH_CREDIT_STALLS] =
+			atomic64_read(&path->data_tx_credit_stalls);
+		v[TBV_HW_PATH_CREDIT_RECEIVED] =
+			atomic64_read(&path->data_tx_credit_received);
+		v[TBV_HW_PATH_TX_CREDITS] =
+			READ_ONCE(path->tx_remote_data_credits);
+		v[TBV_HW_PATH_TX_CREDIT_MAX] =
+			READ_ONCE(path->tx_remote_data_credit_max);
+		v[TBV_HW_PATH_TX_DATA_QUEUED] = READ_ONCE(path->tx_data_queued);
+		v[TBV_HW_PATH_RX_COMPLETED] =
+			atomic64_read(&path->data_rx_completed);
+		v[TBV_HW_PATH_RAW_CANCEL_KEPT] =
+			atomic64_read(&path->tx_raw_cancel_kept);
+		v[TBV_HW_PATH_RX_RAW_PENDING] = READ_ONCE(path->rx_raw_pending);
+	}
+	return stats->num_counters;
+}
+
 static const struct ib_device_ops tbv_ibdev_ops = {
 	.owner = THIS_MODULE,
 	.driver_id = RDMA_DRIVER_UNKNOWN,
@@ -10482,6 +10592,8 @@ static const struct ib_device_ops tbv_ibdev_ops = {
 	.reg_user_mr = tbv_reg_user_mr,
 	.reg_user_mr_dmabuf = tbv_reg_user_mr_dmabuf,
 	.dereg_mr = tbv_dereg_mr,
+	.alloc_hw_device_stats = tbv_alloc_hw_device_stats,
+	.get_hw_stats = tbv_get_hw_stats,
 
 	INIT_RDMA_OBJ_SIZE(ib_ucontext, tbv_ucontext, base),
 	INIT_RDMA_OBJ_SIZE(ib_pd, tbv_pd, base),
