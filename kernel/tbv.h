@@ -26,6 +26,12 @@
 #define TBV_ETH_ALEN 6
 #define TBV_NATIVE_PROTOCOL_KEY "tbverbs"
 #define TBV_NATIVE_MAX_LANES 4
+/*
+ * Paths one QP may spread a large dma-buf SEND over (2026-12-17): the lanes
+ * of every link (cable) to its host, which the remote side names in native
+ * control (remote_host_id).
+ */
+#define TBV_NATIVE_MAX_DATA_PATHS (2 * TBV_NATIVE_MAX_LANES)
 #define TBV_DATA_PDF_FRAME_START 1
 #define TBV_DATA_PDF_FRAME_END 3
 #define TBV_NATIVE_PRTCID 1
@@ -545,6 +551,11 @@ struct tbv_state {
 	atomic64_t data_wr_no_recv_credit;
 	atomic64_t data_wr_copied;
 	atomic64_t data_wr_zcopy;
+	/* dma-buf SENDs striped over more than one link (2026-12-17). */
+	atomic64_t data_wr_stripe_links;
+	/* dma-buf MRs also mapped for another NHI, and failed attempts. */
+	atomic64_t dmabuf_alt_map;
+	atomic64_t dmabuf_alt_map_fail;
 	atomic64_t data_wr_zcopy_fallback;
 	atomic64_t data_wr_zcopy_fallback_striping;
 	atomic64_t data_wr_zcopy_fallback_unsafe_sge;
@@ -704,7 +715,12 @@ struct tb_ring;
 struct tb_xdomain;
 typedef void (*tbv_path_tx_done_fn)(void *ctx, int status);
 typedef int (*tbv_path_tx_fill_fn)(void *ctx, void *dst, u32 len);
-typedef int (*tbv_path_next_page_fn)(void *ctx, struct page **page,
+/*
+ * dma_dev: the NHI of the path the page goes out on (a premapped dma-buf
+ * address must be mapped for it; 2026-12-17, links on two NHIs).
+ */
+typedef int (*tbv_path_next_page_fn)(void *ctx, struct device *dma_dev,
+				     struct page **page,
 				     u32 *page_off, u32 *length,
 				     dma_addr_t *dma, bool *premapped,
 				     tbv_path_tx_done_fn *done,

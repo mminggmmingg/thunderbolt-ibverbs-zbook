@@ -3016,8 +3016,8 @@ int tbv_path_send_page_stream_multi(struct tbv_path **paths, u32 npaths,
 			u32 page_off = 0;
 			u32 len = 0;
 
-			ret = next(next_ctx, &page, &page_off, &len, &dma,
-				   &premapped, &done, &done_ctx);
+			ret = next(next_ctx, dma_dev, &page, &page_off, &len,
+				   &dma, &premapped, &done, &done_ctx);
 			if (ret)
 				goto err_release;
 			/* premapped(dma-buf/GPU): dma 는 이미 NHI-매핑, page 없음. */

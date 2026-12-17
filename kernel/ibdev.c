@@ -133,6 +133,16 @@ module_param(raw_stripe_min_bytes, uint, 0644);
 MODULE_PARM_DESC(raw_stripe_min_bytes,
 		 "dma-buf SENDs of at least this many bytes go over all lanes of the peer (0 = one lane). Read per post.");
 /*
+ * 2026-12-17: such a SEND also uses the lanes of the other links (cables) to
+ * the same host, which the remote side names in native control. Each link is
+ * its own NHI and IOMMU domain, so a dma-buf MR is also mapped for the other
+ * NHIs at registration; a link whose NHI it is not mapped for is left out.
+ */
+static bool raw_stripe_links = true;
+module_param(raw_stripe_links, bool, 0644);
+MODULE_PARM_DESC(raw_stripe_links,
+		 "Large dma-buf SENDs (raw_stripe_min_bytes) also go over the other links (cables) to the same host. Default Y; read per post.");
+/*
  * 2026-12-16: poll_cq on an empty CQ handles completed RX frames itself
  * (tbv_path_rx_busy_poll). The usb4_rdma provider returns 0 from its shared
  * counter without entering the kernel, so only a caller that enters the
@@ -547,6 +557,8 @@ struct tbv_qp {
 	bool apple_rx_discard;
 };
 
+#define TBV_MR_MAX_ALT_MAPS 3
+
 struct tbv_mr {
 	struct ib_mr base;
 	struct tbv_state *owner;
@@ -565,6 +577,15 @@ struct tbv_mr {
 	u64 dmabuf_offset;		/* reg_user_mr_dmabuf 의 dma-buf 내 시작 오프셋.
 					 * dmabuf_map 은 dma-buf 전체를 0 부터 매핑하므로
 					 * CPU 기록 경로에서 반드시 더해야 한다. */
+	/*
+	 * dma-buf MR (2026-12-17): the same range attached to and mapped for
+	 * the other NHIs (links), so a SEND striped over every link to the
+	 * peer host posts addresses mapped for each path's NHI. umem stays the
+	 * mapping for the registering device.
+	 */
+	struct ib_umem *alt_umems[TBV_MR_MAX_ALT_MAPS];
+	struct device *alt_devs[TBV_MR_MAX_ALT_MAPS];	/* referenced */
+	u32 nr_alt_umems;
 	/* Where the last CPU copy into or out of the umem landed: the sg entry
 	 * and its byte offset within the umem.  The frames of one WR copy at
 	 * increasing offsets, so the next copy starts here instead of walking
@@ -708,6 +729,7 @@ struct tbv_read_req_work {
  */
 struct tbv_dma_cursor {
 	const struct tbv_mr *mr;
+	const struct ib_umem *umem;	/* which mapping of the MR */
 	struct scatterlist *sg;
 	unsigned int idx;
 	size_t base;	/* byte offset of sg within the umem's DMA ranges */
@@ -721,7 +743,8 @@ struct tbv_send_page_stream {
 	u32 total_len;
 	u32 max_chunk;
 	int nsegs;
-	struct tbv_dma_cursor dma_cur;
+	/* One per mapping of the MR (registering NHI, then the others). */
+	struct tbv_dma_cursor dma_cur[1 + TBV_MR_MAX_ALT_MAPS];
 };
 
 struct tbv_apple_send_fill {
@@ -758,9 +781,10 @@ static int tbv_umem_page_from_addr(struct tbv_mr *mr, u64 addr, u32 max_len,
 				   struct page **page_out,
 				   u32 *page_off_out, u32 *len_out);
 /* Layer2: dma-buf(GPU) MR 의 NHI-매핑 sgt 에서 dma_addr 직접 얻기(dma_map 불필요). */
-static int tbv_umem_dma_from_addr(struct tbv_mr *mr, u64 addr, u32 max_len,
+static int tbv_umem_dma_from_addr(struct tbv_mr *mr, struct device *dev,
+				  u64 addr, u32 max_len,
 				  dma_addr_t *dma_out, u32 *len_out,
-				  struct tbv_dma_cursor *cur);
+				  struct tbv_dma_cursor *curs);
 static int tbv_rx_copy_to_wqe(struct tbv_state *state,
 			      const struct tbv_recv_wqe *wqe, u32 offset,
 			      const void *payload, u32 len, u32 *delivered);
@@ -789,8 +813,11 @@ static int tbv_qp_consume_remote_recv_credit(struct tbv_qp *tqp);
 static void tbv_qp_return_remote_recv_credit(struct tbv_qp *tqp);
 static u32 tbv_collect_native_data_paths_for_qp_locked(struct tbv_qp *tqp,
 						       struct tbv_path **paths,
-						       u32 max_paths);
+						       u32 max_paths,
+						       bool all_links);
 static void tbv_release_path_refs(struct tbv_path **paths, u32 path_count);
+static struct ib_umem *tbv_mr_dmabuf_umem_for(struct tbv_mr *mr,
+					      struct device *dev, u32 *slot);
 static int tbv_send_ack(struct tbv_qp *tqp, u32 dest_qp, u32 src_qp,
 			u32 psn, int status);
 static int tbv_send_ack_on_path(struct tbv_qp *tqp,
@@ -971,6 +998,11 @@ static void tbv_mr_free(struct tbv_mr *mr)
 			dma_buf_vunmap_unlocked(udb->attach->dmabuf,
 						&mr->dmabuf_map);
 		mr->dmabuf_vmapped = false;
+	}
+	while (mr->nr_alt_umems) {
+		mr->nr_alt_umems--;
+		ib_umem_release(mr->alt_umems[mr->nr_alt_umems]);
+		put_device(mr->alt_devs[mr->nr_alt_umems]);
 	}
 	if (mr->umem)
 		ib_umem_release(mr->umem);
@@ -1879,7 +1911,7 @@ static void tbv_qp_flush_reads(struct tbv_qp *tqp, struct list_head *flush)
 static void tbv_cancel_send_ctx_packets(struct tbv_send_ctx *send)
 {
 	struct tbv_qp *tqp;
-	struct tbv_path *paths[TBV_NATIVE_MAX_LANES] = {};
+	struct tbv_path *paths[TBV_NATIVE_MAX_DATA_PATHS] = {};
 	u32 path_count = 0;
 	u32 i;
 
@@ -1899,9 +1931,10 @@ static void tbv_cancel_send_ctx_packets(struct tbv_send_ctx *send)
 		return;
 	}
 
+	/* Every link: a large dma-buf SEND may have gone over all of them. */
 	mutex_lock(&tqp->owner->lock);
 	path_count = tbv_collect_native_data_paths_for_qp_locked(
-		tqp, paths, ARRAY_SIZE(paths));
+		tqp, paths, ARRAY_SIZE(paths), true);
 	mutex_unlock(&tqp->owner->lock);
 
 	if (!path_count) {
@@ -2074,19 +2107,11 @@ static void tbv_qp_unbind_rail(struct tbv_qp *tqp)
 	tqp->rail = NULL;
 }
 
-static u32 tbv_collect_native_data_paths_for_qp_locked(struct tbv_qp *tqp,
-						       struct tbv_path **paths,
-						       u32 max_paths)
+static u32 tbv_collect_peer_data_paths_locked(struct tbv_peer *peer,
+					      struct tbv_path **paths,
+					      u32 count, u32 max_paths)
 {
-	struct tbv_peer *peer;
 	struct tbv_rail *rail;
-	u32 count = 0;
-
-	if (!tqp->rail || max_paths == 0)
-		return 0;
-	peer = tqp->rail->peer;
-	if (!peer || peer->backend != TBV_BACKEND_NATIVE)
-		return 0;
 
 	list_for_each_entry(rail, &peer->rails, node) {
 		if (count == max_paths)
@@ -2095,7 +2120,43 @@ static u32 tbv_collect_native_data_paths_for_qp_locked(struct tbv_qp *tqp,
 			continue;
 		paths[count++] = &rail->path;
 	}
+	return count;
+}
 
+/*
+ * The ready data paths of a native QP: its own link's lanes first and, with
+ * all_links (2026-12-17, after donnerkeule 98c9bfa), those of every other
+ * link to the same host, which the remote side names in native control.
+ * Takes a reference on each returned path.
+ */
+static u32 tbv_collect_native_data_paths_for_qp_locked(struct tbv_qp *tqp,
+						       struct tbv_path **paths,
+						       u32 max_paths,
+						       bool all_links)
+{
+	struct tbv_peer *peer;
+	struct tbv_peer *pos;
+	u32 count;
+
+	if (!tqp->rail || max_paths == 0)
+		return 0;
+	peer = tqp->rail->peer;
+	if (!peer || peer->backend != TBV_BACKEND_NATIVE)
+		return 0;
+
+	count = tbv_collect_peer_data_paths_locked(peer, paths, 0, max_paths);
+	if (!all_links || !peer->remote_host_known)
+		return count;
+
+	list_for_each_entry(pos, &peer->state->peers, node) {
+		if (pos == peer || pos->backend != TBV_BACKEND_NATIVE ||
+		    !pos->remote_host_known ||
+		    memcmp(pos->remote_host_id, peer->remote_host_id,
+			   sizeof(pos->remote_host_id)))
+			continue;
+		count = tbv_collect_peer_data_paths_locked(pos, paths, count,
+							   max_paths);
+	}
 	return count;
 }
 
@@ -2220,6 +2281,38 @@ static void tbv_release_path_refs(struct tbv_path **paths, u32 path_count)
 		if (paths[i])
 			tbv_rail_put(paths[i]->rail);
 	}
+}
+
+/*
+ * Keeps the paths whose NHI the dma-buf MR is mapped for (2026-12-17: links
+ * on another NHI are another IOMMU domain), in order, and drops the
+ * reference of the others. Call without state->lock. Returns the count kept.
+ */
+static u32 tbv_keep_paths_mapped_for_mr(struct tbv_qp *tqp,
+					struct tbv_path **paths, u32 npaths,
+					struct tbv_mr *mr)
+{
+	bool other_link = false;
+	u32 kept = 0;
+	u32 i;
+
+	for (i = 0; i < npaths; i++) {
+		struct tbv_path *p = paths[i];
+		u32 slot;
+
+		if (!p->tx_ring ||
+		    !tbv_mr_dmabuf_umem_for(mr, tb_ring_dma_device(p->tx_ring),
+					    &slot)) {
+			tbv_release_path_refs(&p, 1);
+			continue;
+		}
+		if (p->rail->peer != tqp->rail->peer)
+			other_link = true;
+		paths[kept++] = p;
+	}
+	if (other_link && kept > 1)
+		atomic64_inc(&tqp->owner->data_wr_stripe_links);
+	return kept;
 }
 
 static struct tbv_path *tbv_path_get_for_response(struct tbv_path *path)
@@ -4552,7 +4645,8 @@ static void tbv_send_page_stream_done(void *ctx, int status)
 	tbv_send_page_stream_put(stream);
 }
 
-static int tbv_send_page_stream_next(void *ctx, struct page **page,
+static int tbv_send_page_stream_next(void *ctx, struct device *dma_dev,
+				     struct page **page,
 				     u32 *page_off, u32 *length,
 				     dma_addr_t *dma, bool *premapped,
 				     tbv_path_tx_done_fn *done,
@@ -4585,9 +4679,10 @@ static int tbv_send_page_stream_next(void *ctx, struct page **page,
 		remaining = min_t(u32, remaining, stream->max_chunk);
 		if (seg->mr->dmabuf) {
 			/* GPU: NHI-매핑 sgt 의 dma_addr 직접 사용(dma_map 불필요). */
-			ret = tbv_umem_dma_from_addr(seg->mr, seg->addr + seg_off,
+			ret = tbv_umem_dma_from_addr(seg->mr, dma_dev,
+						     seg->addr + seg_off,
 						     remaining, dma, length,
-						     &stream->dma_cur);
+						     stream->dma_cur);
 			if (ret)
 				return ret;
 			*premapped = true;
@@ -4670,7 +4765,7 @@ static bool tbv_send_segments_zcopy_safe(struct tbv_send_segment *segs,
 				/* dma-buf: NHI-매핑 sgt 에서 직접 DMA, CPU page 접근 없음 → 안전. */
 				dma_addr_t dma;
 
-				ret = tbv_umem_dma_from_addr(seg->mr,
+				ret = tbv_umem_dma_from_addr(seg->mr, NULL,
 							     seg->addr + seg_off,
 							     remaining, &dma, &len,
 							     &cur);
@@ -4756,12 +4851,12 @@ static int tbv_native_send_ctx_post_frames(struct tbv_send_ctx *ctx,
 	struct tbv_qp *tqp = ctx->tqp;
 	struct tbv_native_data_header hdr = {};
 	struct tbv_path *path = NULL;
-	struct tbv_path *paths[TBV_NATIVE_MAX_LANES] = {};
-	struct list_head frame_lists[TBV_NATIVE_MAX_LANES];
-	struct list_head packet_lists[TBV_NATIVE_MAX_LANES];
-	u32 reservations[TBV_NATIVE_MAX_LANES] = {};
-	u32 frame_counts[TBV_NATIVE_MAX_LANES] = {};
-	u32 packet_counts[TBV_NATIVE_MAX_LANES] = {};
+	struct tbv_path *paths[TBV_NATIVE_MAX_DATA_PATHS] = {};
+	struct list_head frame_lists[TBV_NATIVE_MAX_DATA_PATHS];
+	struct list_head packet_lists[TBV_NATIVE_MAX_DATA_PATHS];
+	u32 reservations[TBV_NATIVE_MAX_DATA_PATHS] = {};
+	u32 frame_counts[TBV_NATIVE_MAX_DATA_PATHS] = {};
+	u32 packet_counts[TBV_NATIVE_MAX_DATA_PATHS] = {};
 	u32 nfrags = ctx->total_len ?
 		     DIV_ROUND_UP(ctx->total_len,
 				  TBV_NATIVE_DATA_MAX_PAYLOAD) : 1;
@@ -4878,23 +4973,26 @@ static int tbv_native_send_ctx_post_frames(struct tbv_send_ctx *ctx,
 					seg0->addr - seg0->mr->start) &
 				       (TBV_NATIVE_DATA_FRAME_SIZE - 1)) == 0;
 
-			mutex_lock(&tqp->owner->lock);
 			if (stripe) {
+				mutex_lock(&tqp->owner->lock);
 				npaths = tbv_collect_native_data_paths_for_qp_locked(
-					tqp, paths, ARRAY_SIZE(paths));
+					tqp, paths, ARRAY_SIZE(paths),
+					READ_ONCE(raw_stripe_links));
+				mutex_unlock(&tqp->owner->lock);
+				npaths = tbv_keep_paths_mapped_for_mr(
+					tqp, paths, npaths, seg0->mr);
 				if (npaths < 2) {
-					mutex_unlock(&tqp->owner->lock);
 					tbv_release_path_refs(paths, npaths);
-					mutex_lock(&tqp->owner->lock);
 					npaths = 0;
 				}
 			}
 			if (!npaths) {
+				mutex_lock(&tqp->owner->lock);
 				paths[0] =
 					tbv_select_native_data_path_for_qp_locked(tqp);
 				npaths = paths[0] ? 1 : 0;
+				mutex_unlock(&tqp->owner->lock);
 			}
-			mutex_unlock(&tqp->owner->lock);
 		}
 		if (!npaths) {
 			atomic64_inc(&tqp->owner->data_wr_no_path);
@@ -4948,7 +5046,7 @@ static int tbv_native_send_ctx_post_frames(struct tbv_send_ctx *ctx,
 		u32 i;
 
 		path_count = tbv_collect_native_data_paths_for_qp_locked(
-			tqp, paths, ARRAY_SIZE(paths));
+			tqp, paths, TBV_NATIVE_MAX_LANES, false);
 		if (!path_count) {
 			ret = -ENOTCONN;
 			goto out_unlock_paths;
@@ -6324,7 +6422,7 @@ static int tbv_send_control_frame_on_all_native_paths(struct tbv_qp *tqp,
 	state = tqp->owner;
 	mutex_lock(&state->lock);
 	path_count = tbv_collect_native_data_paths_for_qp_locked(
-		tqp, paths, ARRAY_SIZE(paths));
+		tqp, paths, ARRAY_SIZE(paths), false);
 	mutex_unlock(&state->lock);
 
 	if (!path_count)
@@ -7270,21 +7368,64 @@ static int tbv_umem_page_from_addr(struct tbv_mr *mr, u64 addr, u32 max_len,
  * `addr`, so the NHI frame can post it directly (no dma_map_page, no CPU touch
  * of GPU device pages).
  */
-static int tbv_umem_dma_from_addr(struct tbv_mr *mr, u64 addr, u32 max_len,
-				  dma_addr_t *dma_out, u32 *len_out,
-				  struct tbv_dma_cursor *cur)
+/* The NHI a dma-buf umem is attached to and mapped for. */
+static struct device *tbv_umem_dmabuf_dev(struct ib_umem *umem)
 {
+	struct ib_umem_dmabuf *udb = to_ib_umem_dmabuf(umem);
+
+	return udb->attach ? udb->attach->dev : NULL;
+}
+
+/*
+ * The mapping of a dma-buf MR for `dev` (NULL: the registering device) and
+ * its slot (0 = mr->umem, 1.. = alt_umems), or NULL if it has none.
+ */
+static struct ib_umem *tbv_mr_dmabuf_umem_for(struct tbv_mr *mr,
+					      struct device *dev, u32 *slot)
+{
+	u32 i;
+
+	*slot = 0;
+	if (!dev || tbv_umem_dmabuf_dev(mr->umem) == dev)
+		return mr->umem;
+	for (i = 0; i < mr->nr_alt_umems; i++) {
+		if (tbv_umem_dmabuf_dev(mr->alt_umems[i]) == dev) {
+			*slot = i + 1;
+			return mr->alt_umems[i];
+		}
+	}
+	return NULL;
+}
+
+/*
+ * `curs` holds one cursor per mapping of the MR (1 + TBV_MR_MAX_ALT_MAPS
+ * entries), or a single one when `dev` is NULL. `dev` is the NHI the address
+ * is posted to (NULL: the registering device).
+ */
+static int tbv_umem_dma_from_addr(struct tbv_mr *mr, struct device *dev,
+				  u64 addr, u32 max_len,
+				  dma_addr_t *dma_out, u32 *len_out,
+				  struct tbv_dma_cursor *curs)
+{
+	struct tbv_dma_cursor *cur = NULL;
 	struct ib_umem_dmabuf *udb;
+	struct ib_umem *umem;
 	struct sg_table *sgt;
 	struct scatterlist *sg;
 	size_t offset;
 	size_t base = 0;
 	u64 end, mr_end;
 	unsigned int i = 0;
+	u32 slot;
 
 	if (!mr->dmabuf || !mr->umem || !max_len)
 		return -EINVAL;
-	udb = to_ib_umem_dmabuf(mr->umem);
+	umem = tbv_mr_dmabuf_umem_for(mr, dev, &slot);
+	if (!umem)
+		return -ENODEV;	/* not mapped for that NHI */
+	if (curs)
+		cur = &curs[slot];
+	udb = to_ib_umem_dmabuf(umem);
 	sgt = udb->sgt;			/* set by ib_umem_dmabuf map (pinned) */
 	if (!sgt)
 		return -EINVAL;
@@ -7295,9 +7436,10 @@ static int tbv_umem_dma_from_addr(struct tbv_mr *mr, u64 addr, u32 max_len,
 	if (addr < mr->start || end > mr_end)
 		return -EFAULT;
 
-	offset = ib_umem_offset(mr->umem) + addr - mr->start;
+	offset = ib_umem_offset(umem) + addr - mr->start;
 	sg = sgt->sgl;
-	if (cur && cur->mr == mr && cur->sg && offset >= cur->base) {
+	if (cur && cur->mr == mr && cur->umem == umem && cur->sg &&
+	    offset >= cur->base) {
 		sg = cur->sg;
 		i = cur->idx;
 		base = cur->base;
@@ -7313,6 +7455,7 @@ static int tbv_umem_dma_from_addr(struct tbv_mr *mr, u64 addr, u32 max_len,
 		*len_out = min_t(u32, (u32)(base + dlen - offset), max_len);
 		if (cur) {
 			cur->mr = mr;
+			cur->umem = umem;
 			cur->sg = sg;
 			cur->idx = i;
 			cur->base = base;
@@ -10058,6 +10201,66 @@ static struct ib_mr *tbv_reg_user_mr(struct ib_pd *pd, u64 start, u64 length,
  *  - RX (RECV SGE, WRITE target): memcpy into the dma_buf_vmap mapping taken
  *    here, then wmb() before the CQE. Without a vmap, RX returns -EOPNOTSUPP.
  */
+/*
+ * Attaches and maps a dma-buf MR's range for the NHIs of the other native
+ * links too (2026-12-17), so a SEND striped over every link to the peer host
+ * (raw_stripe_links) posts addresses mapped for each path's NHI: each NHI is
+ * its own IOMMU group (c5:00.5, c5:00.6 on the ZBooks, DMA-FQ). Best effort:
+ * without a mapping, that NHI's links are left out of the stripe.
+ */
+static void tbv_mr_map_dmabuf_other_nhis(struct tbv_mr *mr, struct ib_pd *pd,
+					 struct device *primary, u64 offset,
+					 u64 length, int fd, int access)
+{
+	struct tbv_state *state = tbv_ibdev_state(pd->device);
+	struct device *devs[TBV_MR_MAX_ALT_MAPS];
+	struct tbv_peer *peer;
+	u32 ndevs = 0;
+	u32 i;
+
+	if (!state)
+		return;
+	mutex_lock(&state->lock);
+	list_for_each_entry(peer, &state->peers, node) {
+		struct device *dev;
+
+		/* tb_ring_dma_device() of this link's rings. */
+		if (peer->backend != TBV_BACKEND_NATIVE || !peer->xd ||
+		    !peer->xd->tb || !peer->xd->tb->nhi ||
+		    !peer->xd->tb->nhi->dev)
+			continue;
+		dev = peer->xd->tb->nhi->dev;
+		if (dev == primary)
+			continue;
+		for (i = 0; i < ndevs && devs[i] != dev; i++)
+			;
+		if (i < ndevs || ndevs == ARRAY_SIZE(devs))
+			continue;
+		devs[ndevs++] = get_device(dev);
+	}
+	mutex_unlock(&state->lock);
+
+	for (i = 0; i < ndevs; i++) {
+		struct ib_umem_dmabuf *udb;
+
+		udb = ib_umem_dmabuf_get_pinned_with_dma_device(pd->device,
+								devs[i], offset,
+								length, fd,
+								access);
+		if (IS_ERR(udb)) {
+			atomic64_inc(&state->dmabuf_alt_map_fail);
+			pr_warn_ratelimited("dma-buf MR: no mapping for %s (%ld); its links are left out of striped SENDs\n",
+					    dev_name(devs[i]), PTR_ERR(udb));
+			put_device(devs[i]);
+			continue;
+		}
+		atomic64_inc(&state->dmabuf_alt_map);
+		mr->alt_umems[mr->nr_alt_umems] = &udb->umem;
+		mr->alt_devs[mr->nr_alt_umems] = devs[i];
+		mr->nr_alt_umems++;
+	}
+}
+
 static struct ib_mr *tbv_reg_user_mr_dmabuf(struct ib_pd *pd, u64 offset,
 					    u64 length, u64 virt_addr, int fd,
 					    int access, struct ib_dmah *dmah,
@@ -10102,6 +10305,8 @@ static struct ib_mr *tbv_reg_user_mr_dmabuf(struct ib_pd *pd, u64 offset,
 
 	mr->umem = &umem_dmabuf->umem;
 	mr->dmabuf = true;
+	tbv_mr_map_dmabuf_other_nhis(mr, pd, dma_device, offset, length, fd,
+				     access);
 	/* RX GPU-direct: dma-buf 를 CPU 로 매핑(iosys_map)해두면 수신 payload 를 GPU 에 기록 가능.
 	 * 실패 시 RX 는 -EOPNOTSUPP(TX 는 무관). UMA 에선 DRAM 매핑. */
 	if (umem_dmabuf->attach && umem_dmabuf->attach->dmabuf &&
@@ -10126,6 +10331,11 @@ static struct ib_mr *tbv_reg_user_mr_dmabuf(struct ib_pd *pd, u64 offset,
 	mr->dmabuf_offset = offset;
 	ret = tbv_mr_publish(mr, pd);
 	if (ret) {
+		while (mr->nr_alt_umems) {
+			mr->nr_alt_umems--;
+			ib_umem_release(mr->alt_umems[mr->nr_alt_umems]);
+			put_device(mr->alt_devs[mr->nr_alt_umems]);
+		}
 		ib_umem_release(mr->umem);	/* handles dma-buf umem */
 		kfree(mr);
 		return ERR_PTR(ret);

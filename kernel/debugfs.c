@@ -146,6 +146,12 @@ static int tbv_debugfs_summary_show(struct seq_file *s, void *unused)
 		   atomic64_read(&state->data_wr_copied));
 	seq_printf(s, "data_wr_zcopy: %lld\n",
 		   atomic64_read(&state->data_wr_zcopy));
+	seq_printf(s, "data_wr_stripe_links: %lld\n",
+		   atomic64_read(&state->data_wr_stripe_links));
+	seq_printf(s, "dmabuf_alt_map: %lld\n",
+		   atomic64_read(&state->dmabuf_alt_map));
+	seq_printf(s, "dmabuf_alt_map_fail: %lld\n",
+		   atomic64_read(&state->dmabuf_alt_map_fail));
 	seq_printf(s, "data_wr_zcopy_fallback: %lld\n",
 		   atomic64_read(&state->data_wr_zcopy_fallback));
 	seq_printf(s, "data_wr_zcopy_fallback_striping: %lld\n",
