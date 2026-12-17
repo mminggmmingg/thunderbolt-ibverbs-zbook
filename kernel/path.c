@@ -1115,10 +1115,15 @@ static bool tbv_path_rx_break_on_header(struct tbv_path *path,
 			    path->rx_raw_psn, path->rx_raw_dest_qp,
 			    path->rx_raw_frag_base, path->rx_raw_done,
 			    path->rx_raw_remaining, hdr.opcode, hdr.psn, len);
-	tbv_ibdev_rx_raw_broken(state, path, path->rx_raw_dest_qp,
-				path->rx_raw_psn);
-	path->rx_raw_pending = false;
-	path->rx_raw_remaining = 0;
+	{
+		/* End the stream first, as tbv_path_rx_raw_payload does. */
+		const u32 qpn = path->rx_raw_dest_qp;
+		const u32 psn = path->rx_raw_psn;
+
+		path->rx_raw_pending = false;
+		path->rx_raw_remaining = 0;
+		tbv_ibdev_rx_raw_broken(state, path, qpn, psn);
+	}
 	return true;
 }
 
