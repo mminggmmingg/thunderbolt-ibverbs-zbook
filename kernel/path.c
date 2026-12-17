@@ -3256,6 +3256,14 @@ static void tbv_path_cancel_data_match(struct tbv_path *path,
 			continue;
 		tbv_path_cancel_record_done(done_list, &done_count, done_max,
 					    packet);
+		/*
+		 * A frame of the kept stream still counts down the stream when it
+		 * completes (tbv_path_finish_raw_stream_if_needed matches on the
+		 * owner); without it the stream never ended and the path's TX
+		 * stopped behind it (12-17 20:11, dc5a5a6, gate=N test).
+		 */
+		if (kept && packet->raw_stream_counted)
+			packet->owner_ctx = owner_ctx;
 		f->done = NULL;
 		f->done_ctx = NULL;
 	}
@@ -3268,6 +3276,8 @@ static void tbv_path_cancel_data_match(struct tbv_path *path,
 		packet->inflight = false;
 		tbv_path_cancel_record_done(done_list, &done_count, done_max,
 					    packet);
+		if (kept && packet->raw_stream_counted)
+			packet->owner_ctx = owner_ctx;	/* as above */
 	}
 	spin_unlock_irqrestore(&path->tx_lock, flags);
 
