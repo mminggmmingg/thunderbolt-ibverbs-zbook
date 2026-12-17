@@ -138,10 +138,16 @@ MODULE_PARM_DESC(raw_stripe_min_bytes,
  * its own NHI and IOMMU domain, so a dma-buf MR is also mapped for the other
  * NHIs at registration; a link whose NHI it is not mapped for is left out.
  */
-static bool raw_stripe_links = true;
+/*
+ * 2026-12-18: default N. With Y, DeepSeek Gufo TP=2 prefill hit "bad
+ * striped fragment" and a QP error twice within minutes
+ * (local_analysis/TBV_1218_RNR_RAW_STRIPE_FAIL.md); Gufo gained nothing from
+ * the second cable (GPU-bound prefill). Y only for tests until fixed.
+ */
+static bool raw_stripe_links;
 module_param(raw_stripe_links, bool, 0644);
 MODULE_PARM_DESC(raw_stripe_links,
-		 "Large dma-buf SENDs (raw_stripe_min_bytes) also go over the other links (cables) to the same host. Default Y; read per post.");
+		 "Large dma-buf SENDs (raw_stripe_min_bytes) also go over the other links (cables) to the same host. Default N (2026-12-18: striped failure under Gufo, see local_analysis); read per post.");
 /*
  * 2026-12-17: the other cables only for a send with nothing earlier on its QP
  * unacknowledged (tbv_qp_send_nothing_earlier_unacked). N is for tests only:
@@ -8010,11 +8016,24 @@ static void tbv_rx_send_error_ack(struct tbv_state *state, struct tbv_qp *tqp,
 	else
 		atomic64_inc(&state->data_rx_send_bad_fragment);
 
-	pr_warn_ratelimited("native SEND %s qpn=0x%x src_qp=0x%x psn=%u opcode=%u total=%u offset=%llu len=%u flags=0x%x expected_psn=%u\n",
+	/*
+	 * 2026-12-18: the old line printed imm_data as "total" and remote_addr
+	 * as "offset". Now the fragment's own offset and length, the lane it
+	 * came on and that lane's raw-stream state.
+	 */
+	pr_warn_ratelimited("native SEND %s qpn=0x%x src_qp=0x%x psn=%u opcode=%u imm=0x%x frag_offset=%llu len=%u flags=0x%x expected_psn=%u path=%s rail=%u raw: pending=%u base=%llu done=%u remaining=%u psn=%u\n",
 			    reason, tqp->base.qp_num, hdr->src_qp,
 			    psn & TBV_PSN_MASK, hdr->opcode, hdr->imm_data,
-			    hdr->remote_addr, hdr->length, hdr->flags,
-			    tqp->rx_expected_psn);
+			    (unsigned long long)hdr->frag_offset, hdr->length,
+			    hdr->flags, tqp->rx_expected_psn,
+			    rx_path && rx_path->tx_ring ?
+				    dev_name(tb_ring_dma_device(rx_path->tx_ring)) : "-",
+			    rx_path && rx_path->rail ? rx_path->rail->rail_id : 0,
+			    rx_path ? rx_path->rx_raw_pending : 0,
+			    rx_path ? (unsigned long long)rx_path->rx_raw_frag_base : 0ULL,
+			    rx_path ? rx_path->rx_raw_done : 0,
+			    rx_path ? rx_path->rx_raw_remaining : 0,
+			    rx_path ? rx_path->rx_raw_psn : 0);
 	tbv_send_ack_on_path(tqp, rx_path, hdr->src_qp, hdr->dest_qp, psn,
 			     TBV_NATIVE_SEND_ACK_ERROR);
 }
@@ -8792,6 +8811,9 @@ static void tbv_rx_send_placed_locked(struct tbv_state *state,
 
 	if (!len || offset % TBV_NATIVE_DATA_FRAME_SIZE ||
 	    (len != TBV_NATIVE_DATA_FRAME_SIZE && offset + len != total_len)) {
+		pr_warn_ratelimited("native striped fragment rejected qpn=0x%x psn=%u offset=%u len=%u total=%u last=%d\n",
+				    tqp->base.qp_num, psn & TBV_PSN_MASK, offset,
+				    len, total_len, last);
 		mutex_unlock(&tqp->rx_lock);
 		tbv_rx_send_error_ack(state, tqp, rx_path, hdr, psn,
 				      "bad striped fragment", false);

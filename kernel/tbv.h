@@ -585,6 +585,8 @@ struct tbv_state {
 	atomic64_t lock_ctrl_contended;
 	atomic64_t lock_ctrl_wait_ns;
 	atomic64_t path_select_nolock_used;
+	/* 2026-12-18: frames of a striped raw stream shorter than a page that are not its last (sender). */
+	atomic64_t data_wr_raw_short_mid;
 	/* dma-buf MRs also mapped for another NHI, and failed attempts. */
 	atomic64_t dmabuf_alt_map;
 	atomic64_t dmabuf_alt_map_fail;

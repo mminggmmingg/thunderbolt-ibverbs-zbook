@@ -3069,6 +3069,13 @@ int tbv_path_send_page_stream_multi(struct tbv_path **paths, u32 npaths,
 			}
 
 			last = prepared + len == total_length;
+			if (striped && len < max_raw_payload && !last) {
+				atomic64_inc(&tbv_path_state(path)->data_wr_raw_short_mid);
+				pr_warn_ratelimited("native raw striped frame shorter than a page mid-message psn=%u sub_start=%u prepared=%u len=%u total=%u dev=%s premapped=%d\n",
+						    hdr->psn, sub_start, prepared, len,
+						    total_length, dev_name(dma_dev),
+						    premapped);
+			}
 
 			if (!premapped) {
 				dma = dma_map_page(dma_dev, page, page_off, len,
