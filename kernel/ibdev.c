@@ -8481,6 +8481,8 @@ static void tbv_rx_invalidate_placed_locked(struct tbv_state *state,
 		msg->received = 0;
 		msg->delivered = 0;
 		msg->placed_gen++;
+		/* Its whole retransmission is needed: restart the receive clock. */
+		msg->started_jiffies = jiffies;
 		atomic64_inc(&state->data_rx_placed_invalidated);
 	}
 	rmsg = tbv_rx_reorder_find(tqp, psn);
@@ -8488,14 +8490,36 @@ static void tbv_rx_invalidate_placed_locked(struct tbv_state *state,
 		tbv_rx_drop_reorder_msg_locked(state, tqp, rmsg);
 }
 
-void tbv_ibdev_rx_raw_broken(struct tbv_state *state, u32 dest_qp, u32 psn)
+/*
+ * A lane's raw stream for (dest_qp, psn) lost a frame (path.c). A striped
+ * SEND is invalidated and rewritten by the retransmission. An in-order raw
+ * SEND or raw WRITE cannot be: its byte count already includes the shifted
+ * pages and the retransmission's pages below it are skipped as duplicates,
+ * so it is failed (error completion and error ACK: fail-stop, as before
+ * raw_resync), never completed with wrong pages.
+ */
+void tbv_ibdev_rx_raw_broken(struct tbv_state *state, struct tbv_path *path,
+			     u32 dest_qp, u32 psn)
 {
 	struct tbv_qp *tqp = tbv_qp_get_by_num(state, dest_qp);
+	struct tbv_rx_message *msg;
 
 	if (!tqp)
 		return;
+	psn &= TBV_PSN_MASK;
 	mutex_lock(&tqp->rx_lock);
-	tbv_rx_invalidate_placed_locked(state, tqp, psn);
+	msg = &tqp->rx_msg;
+	if (msg->active && !msg->placed && msg->psn == psn) {
+		atomic64_inc(&state->data_rx_raw_broken_failed);
+		tbv_rx_fail_active_send(state, tqp, path, IB_WC_LOC_PROT_ERR);
+	} else {
+		tbv_rx_invalidate_placed_locked(state, tqp, psn);
+	}
+	if (tqp->rx_write.active && tqp->rx_write.psn == psn) {
+		atomic64_inc(&state->data_rx_raw_broken_failed);
+		tbv_rx_fail_active_write_locked(state, tqp, path,
+						IB_WC_LOC_PROT_ERR);
+	}
 	mutex_unlock(&tqp->rx_lock);
 	tbv_qp_put(tqp);
 }
@@ -8858,7 +8882,7 @@ static void tbv_rx_send_placed_locked(struct tbv_state *state,
 		pr_warn_ratelimited("native striped fragment rejected qpn=0x%x psn=%u offset=%u len=%u total=%u last=%d\n",
 				    tqp->base.qp_num, psn & TBV_PSN_MASK, offset,
 				    len, total_len, last);
-		if (READ_ONCE(raw_resync)) {
+		if (READ_ONCE(tbv_raw_resync)) {
 			/*
 			 * A shifted raw stream (lost frame): earlier frames of
 			 * it may sit one page off, so throw the message's

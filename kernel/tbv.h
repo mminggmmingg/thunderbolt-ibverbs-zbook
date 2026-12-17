@@ -605,6 +605,8 @@ struct tbv_state {
 	atomic64_t data_rx_striped_dropped;
 	/* raw_resync: placements of a message thrown away for its retransmission. */
 	atomic64_t data_rx_placed_invalidated;
+	/* raw_resync: in-order raw SEND/WRITE failed (fail-stop) on a break. */
+	atomic64_t data_rx_raw_broken_failed;
 	/* dma-buf MRs also mapped for another NHI, and failed attempts. */
 	atomic64_t dmabuf_alt_map;
 	atomic64_t dmabuf_alt_map_fail;
@@ -780,9 +782,11 @@ typedef int (*tbv_path_next_page_fn)(void *ctx, struct device *dma_dev,
 #define TBV_PATH_SEND_CONTROL	BIT(0)
 #define TBV_PATH_SEND_DEFER	BIT(1)
 extern const uuid_t tbv_native_service_uuid;
-extern bool raw_resync;	/* path.c, 2026-12-18 */
+extern bool tbv_raw_resync;	/* path.c, module parameter raw_resync, 2026-12-18 */
 struct tbv_state;
-void tbv_ibdev_rx_raw_broken(struct tbv_state *state, u32 dest_qp, u32 psn);
+struct tbv_path;
+void tbv_ibdev_rx_raw_broken(struct tbv_state *state, struct tbv_path *path,
+			     u32 dest_qp, u32 psn);
 
 int tbv_config_parse(struct tbv_config *cfg, const char *compat,
 		     const char *profile, const char *tbnet,

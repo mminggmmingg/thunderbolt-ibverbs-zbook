@@ -119,18 +119,19 @@ MODULE_PARM_DESC(apple_tx_e2e,
 /*
  * 2026-12-18: frames of a raw stream carry no header, so one lost frame
  * shifts the rest of the stream and swallows the next header (seen under GPU
- * memory load with striped messages, dsr-rnr). With raw_resync a
- * header-sized frame that is not the stream's last payload and parses as a
- * raw-stream header starts the new stream, and a frame that fails header
- * parsing still returns its data credit (each one leaked a credit before:
- * 167/768 left on one lane after a few failures). The broken message is
- * left to the sender's retransmission (ibdev.c drops its striped fragments
- * without an error ACK).
+ * memory load with striped messages, dsr-rnr). With raw_resync any frame
+ * that carries a tbv header (magic, version and header size: a 64-bit
+ * signature raw payload practically never starts with) ends the stream and
+ * is then handled as a framed frame (raw header, control, ACK, another QP's
+ * data); the broken message is invalidated (striped: the retransmission
+ * rewrites it) or failed (in order: fail-stop), see tbv_ibdev_rx_raw_broken.
+ * A frame that fails header parsing still returns its data credit (each one
+ * leaked a credit before: 167/768 left on one lane after a few failures).
  */
-bool raw_resync = true;
-module_param(raw_resync, bool, 0644);
+bool tbv_raw_resync = true;
+module_param_named(raw_resync, tbv_raw_resync, bool, 0644);
 MODULE_PARM_DESC(raw_resync,
-		 "Recover from a lost raw-stream frame: resync on the next raw header, return credits of unparsable frames, drop bad striped fragments without an error ACK. Default Y; read per frame (2026-12-18).");
+		 "Recover from a lost raw-stream frame: a frame carrying a tbv header ends the stream, the broken message is invalidated (striped) or failed (in order), unparsable payload frames return their credit, bad striped fragments get no error ACK. Default Y; read per frame (2026-12-18).");
 
 static bool raw_stripe_equal = true;
 module_param(raw_stripe_equal, bool, 0644);
@@ -1094,35 +1095,30 @@ static void tbv_path_rx_start_raw(struct tbv_path *path,
 }
 
 /*
- * raw_resync: a header-sized frame inside a raw stream that is not its last
- * payload. If it is a valid raw-stream header, the old stream lost a frame:
- * start the new one (true). Otherwise the caller takes it as payload.
+ * raw_resync: inside a raw stream, a frame that parses as a tbv header is
+ * not payload; the stream lost a frame. End it, let the receiver drop or
+ * fail its message, and return true so the caller handles the frame as a
+ * framed one. 2026-12-18 review: the first version only looked at 48 B
+ * frames, so a lost page followed by another QP's 4096 B data frame (or a
+ * header at remaining == 48) still completed a message with a wrong page.
  */
-static bool tbv_path_rx_try_resync(struct tbv_path *path,
-				   struct tbv_state *state,
-				   const void *buf, u32 len)
+static bool tbv_path_rx_break_on_header(struct tbv_path *path,
+					struct tbv_state *state,
+					const void *buf, u32 len)
 {
 	struct tbv_native_data_header hdr;
 
-	if (tbv_native_data_parse_header(buf, len, &hdr) ||
-	    !(hdr.flags & TBV_NATIVE_DATA_F_RAW_STREAM) || !hdr.length ||
-	    (hdr.flags & ~(TBV_NATIVE_DATA_F_LAST |
-			   TBV_NATIVE_DATA_F_SOLICITED |
-			   TBV_NATIVE_DATA_F_RAW_STREAM |
-			   TBV_NATIVE_DATA_F_RAW_STRIPED)))
+	if (tbv_native_data_parse_header(buf, len, &hdr))
 		return false;
-	if (state)
-		atomic64_inc(&state->data_rx_raw_resync);
-	pr_warn_ratelimited("native raw stream resync: lane lost a frame (old psn=%u base=%u done=%u remaining=%u, new psn=%u frag_offset=%llu length=%u)\n",
-			    path->rx_raw_psn, path->rx_raw_frag_base,
-			    path->rx_raw_done, path->rx_raw_remaining,
-			    hdr.psn, (unsigned long long)hdr.frag_offset,
-			    hdr.length);
-	/* The old stream's message: its later frames sat one page off. */
-	if (state && path->rx_raw_pending)
-		tbv_ibdev_rx_raw_broken(state, path->rx_raw_dest_qp,
-					path->rx_raw_psn);
-	tbv_path_rx_start_raw(path, &hdr);
+	atomic64_inc(&state->data_rx_raw_resync);
+	pr_warn_ratelimited("native raw stream broken: lane lost a frame (old psn=%u qp=0x%x base=%u done=%u remaining=%u, next frame op=%u psn=%u len=%u)\n",
+			    path->rx_raw_psn, path->rx_raw_dest_qp,
+			    path->rx_raw_frag_base, path->rx_raw_done,
+			    path->rx_raw_remaining, hdr.opcode, hdr.psn, len);
+	tbv_ibdev_rx_raw_broken(state, path, path->rx_raw_dest_qp,
+				path->rx_raw_psn);
+	path->rx_raw_pending = false;
+	path->rx_raw_remaining = 0;
 	return true;
 }
 
@@ -1284,6 +1280,10 @@ static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
 				    path->rx_raw_remaining);
 	}
 	was_raw_payload = path->rx_raw_pending;
+	if (was_raw_payload && state && READ_ONCE(tbv_raw_resync) &&
+	    len <= TBV_DATA_FRAME_SIZE &&
+	    tbv_path_rx_break_on_header(path, state, f->buf, len))
+		was_raw_payload = false;
 	if (len <= TBV_DATA_FRAME_SIZE && state) {
 		struct tbv_native_data_header hdr;
 		int ret;
@@ -1292,11 +1292,6 @@ static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
 		    path->rail->peer->backend == TBV_BACKEND_APPLE) {
 			tbv_ibdev_rx_apple_frame(state, path, f->buf, len,
 						 frame->sof, frame->eof);
-		} else if (was_raw_payload && READ_ONCE(raw_resync) &&
-			   len == TBV_NATIVE_DATA_HDR_SIZE &&
-			   len != path->rx_raw_remaining &&
-			   tbv_path_rx_try_resync(path, state, f->buf, len)) {
-			return_rx_credits = 1;
 		} else if (was_raw_payload) {
 			return_rx_credits = 1;
 			tbv_path_rx_raw_payload(path, state, f->buf, len);
@@ -1354,7 +1349,7 @@ static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
 				if (!ret &&
 				    tbv_native_data_consumes_rx_credit(hdr.opcode))
 					return_rx_credits = 1;
-				else if (ret && READ_ONCE(raw_resync) &&
+				else if (ret && READ_ONCE(tbv_raw_resync) &&
 					 len > TBV_NATIVE_DATA_HDR_SIZE) {
 					/* A payload frame of a broken raw stream. */
 					return_rx_credits = 1;
