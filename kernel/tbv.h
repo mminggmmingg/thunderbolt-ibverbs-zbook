@@ -587,6 +587,13 @@ struct tbv_state {
 	atomic64_t path_select_nolock_used;
 	/* 2026-12-18: frames of a striped raw stream shorter than a page that are not its last (sender). */
 	atomic64_t data_wr_raw_short_mid;
+	/*
+	 * 2026-12-18: RX descriptors the NHI marked CRC error / buffer overrun
+	 * (tbv did not look at them before; such a frame in a raw stream
+	 * shifts the stream). Counted and logged, still processed as before.
+	 */
+	atomic64_t data_rx_desc_crc_error;
+	atomic64_t data_rx_desc_overrun;
 	/* dma-buf MRs also mapped for another NHI, and failed attempts. */
 	atomic64_t dmabuf_alt_map;
 	atomic64_t dmabuf_alt_map_fail;

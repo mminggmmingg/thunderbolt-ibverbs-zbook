@@ -1210,6 +1210,17 @@ static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
 
 	dma_sync_single_for_cpu(tb_ring_dma_device(ring), f->dma,
 				TBV_DATA_FRAME_SIZE, DMA_FROM_DEVICE);
+	if (frame->flags & (RING_DESC_CRC_ERROR | RING_DESC_BUFFER_OVERRUN)) {
+		if (state)
+			atomic64_inc(frame->flags & RING_DESC_CRC_ERROR ?
+					     &state->data_rx_desc_crc_error :
+					     &state->data_rx_desc_overrun);
+		pr_warn_ratelimited("tbv RX descriptor flags 0x%x len=%u ring=%s raw_pending=%u remaining=%u\n",
+				    frame->flags, len,
+				    dev_name(tb_ring_dma_device(ring)),
+				    path->rx_raw_pending,
+				    path->rx_raw_remaining);
+	}
 	was_raw_payload = path->rx_raw_pending;
 	if (len <= TBV_DATA_FRAME_SIZE && state) {
 		struct tbv_native_data_header hdr;
