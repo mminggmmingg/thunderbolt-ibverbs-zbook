@@ -108,6 +108,19 @@ module_param(apple_tx_e2e, bool, 0644);
 MODULE_PARM_DESC(apple_tx_e2e,
 		 "Enable E2E flow control on Apple-compatible TX rings");
 
+/*
+ * 2026-12-18 (test): Y = 2b88866's equal sub-streams (a multiple of the
+ * path count, first path turning with the PSN; a 1-1.5 MiB message is
+ * split too). N = f8e0913's split (sub-streams of up to sub_max frames,
+ * from paths[0]; such a message stays one sub-stream). Under GPU memory
+ * load striped messages lost a frame on 12-18 (dsr-rnr); this tells the
+ * two splits apart without a reload.
+ */
+static bool raw_stripe_equal = true;
+module_param(raw_stripe_equal, bool, 0644);
+MODULE_PARM_DESC(raw_stripe_equal,
+		 "Striped raw SENDs: Y equal sub-streams over all paths (2b88866, default), N up to sub_max frames each from the first path (f8e0913). Read per post (test, 2026-12-18).");
+
 static bool apple_rx_raw_mode;
 module_param(apple_rx_raw_mode, bool, 0644);
 MODULE_PARM_DESC(apple_rx_raw_mode,
@@ -2999,7 +3012,7 @@ int tbv_path_send_page_stream_multi(struct tbv_path **paths, u32 npaths,
 	}
 	if (!striped)
 		npaths = 1;
-	if (striped) {
+	if (striped && READ_ONCE(raw_stripe_equal)) {
 		/*
 		 * 2026-12-17: equal sub-streams, a multiple of npaths of them, and
 		 * the first one on a path that turns with the PSN. With up to
