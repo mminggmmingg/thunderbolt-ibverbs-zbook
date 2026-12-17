@@ -143,6 +143,15 @@ module_param(raw_stripe_links, bool, 0644);
 MODULE_PARM_DESC(raw_stripe_links,
 		 "Large dma-buf SENDs (raw_stripe_min_bytes) also go over the other links (cables) to the same host. Default Y; read per post.");
 /*
+ * 2026-12-17: the other cables only for a send with nothing earlier on its QP
+ * unacknowledged (tbv_qp_send_nothing_earlier_unacked). N is for tests only:
+ * it brings back c85718f's behaviour, whose reorder overflow wedged the link.
+ */
+static bool raw_stripe_links_gate = true;
+module_param(raw_stripe_links_gate, bool, 0644);
+MODULE_PARM_DESC(raw_stripe_links_gate,
+		 "Use the other cables only when nothing earlier on the QP is unacknowledged. Default Y; N only for tests (c85718f behaviour). Read per post.");
+/*
  * 2026-12-16: poll_cq on an empty CQ handles completed RX frames itself
  * (tbv_path_rx_busy_poll). The usb4_rdma provider returns 0 from its shared
  * counter without entering the kernel, so only a caller that enters the
@@ -5007,7 +5016,9 @@ static int tbv_native_send_ctx_post_frames(struct tbv_send_ctx *ctx,
 				/* Both cables only with nothing earlier in flight. */
 				const bool all_links =
 					READ_ONCE(raw_stripe_links) &&
-					tbv_qp_send_nothing_earlier_unacked(tqp, ctx);
+					(!READ_ONCE(raw_stripe_links_gate) ||
+					 tbv_qp_send_nothing_earlier_unacked(tqp,
+									     ctx));
 
 				mutex_lock(&tqp->owner->lock);
 				npaths = tbv_collect_native_data_paths_for_qp_locked(

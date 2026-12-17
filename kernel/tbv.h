@@ -244,6 +244,8 @@ struct tbv_path {
 	u64 rx_credit_cum_sent;	/* RX completion only */
 	atomic64_t data_rx_completed;
 	atomic64_t data_rx_canceled;
+	/* Frames of a started raw stream kept by a cancel (2026-12-17). */
+	atomic64_t tx_raw_cancel_kept;
 	atomic64_t data_rx_credit_sent;
 	atomic64_t data_rx_credit_send_error;
 	atomic64_t data_rx_repost_failed;

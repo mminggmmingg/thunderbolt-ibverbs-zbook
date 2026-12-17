@@ -1656,6 +1656,10 @@ int tbv_path_alloc_rings(struct tbv_path *path, struct tb_xdomain *xd,
 		goto err_out_hop;
 	}
 	path->local_rx_hop = path->rx_ring->hop;
+	/* A new ring starts outside any raw stream (2026-12-17). */
+	path->rx_raw_pending = false;
+	path->rx_raw_remaining = 0;
+	path->rx_raw_done = 0;
 
 	ret = tbv_path_configure_ring_throttling(path);
 	if (ret)
@@ -3184,6 +3188,8 @@ static void tbv_path_cancel_data_match(struct tbv_path *path,
 	u32 done_count = 0;
 	u32 done_max;
 	bool raw_stream_canceled = false;
+	bool keep_raw;
+	u32 kept = 0;
 
 	if ((!done || !done_ctx) && !owner_ctx)
 		return;
@@ -3194,18 +3200,32 @@ static void tbv_path_cancel_data_match(struct tbv_path *path,
 		return;
 
 	spin_lock_irqsave(&path->tx_lock, flags);
-	if (owner_ctx && path->tx_raw_stream_active &&
-	    path->tx_raw_stream_owner == owner_ctx) {
-		path->tx_raw_stream_active = false;
-		path->tx_raw_stream_owner = NULL;
-		path->tx_raw_stream_end_seen = false;
-		path->tx_raw_stream_inflight = 0;
-		raw_stream_canceled = true;
-	}
+	/*
+	 * 2026-12-17: the rest of a raw (sub-)stream whose header is already on
+	 * the ring is not canceled. The receiving path takes the next frames as
+	 * that stream's payload whatever they are, so dropping them made it eat
+	 * the control frames (PATH_CREDIT, ACKs) and tbe0 frames that followed:
+	 * once the eaten credit returns were missing, the path's TX stopped for
+	 * good (c85718f, 12-17 17:06, after a striped SEND failed and its QP was
+	 * flushed). Those frames go out as queued and their done callbacks run
+	 * as they complete; the stream's later sub-streams, not started, are
+	 * canceled. The receiver drops the payload of a finished or failed
+	 * message.
+	 */
+	keep_raw = owner_ctx && path->tx_raw_stream_active &&
+		   path->tx_raw_stream_owner == owner_ctx;
 	list_for_each_entry_safe(packet, tmp, &path->tx_data_queue, node) {
 		if (!tbv_path_packet_matches(packet, done, done_ctx,
 					     owner_ctx))
 			continue;
+		if (keep_raw) {
+			if (!packet->raw_stream_start) {
+				kept++;
+				continue;
+			}
+			/* The owner's next (sub-)stream: not started. */
+			keep_raw = false;
+		}
 		list_del_init(&packet->node);
 		packet->queued = false;
 			if (path->tx_data_queued)
@@ -3213,6 +3233,18 @@ static void tbv_path_cancel_data_match(struct tbv_path *path,
 			packet->owner_ctx = NULL;
 			list_add_tail(&packet->node, &cancel);
 	}
+
+	if (owner_ctx && !kept && path->tx_raw_stream_active &&
+	    path->tx_raw_stream_owner == owner_ctx) {
+		/* Nothing of it left to queue: frames on the ring keep order. */
+		path->tx_raw_stream_active = false;
+		path->tx_raw_stream_owner = NULL;
+		path->tx_raw_stream_end_seen = false;
+		path->tx_raw_stream_inflight = 0;
+		raw_stream_canceled = true;
+	}
+	if (kept)
+		atomic64_add(kept, &path->tx_raw_cancel_kept);
 
 	for (i = 0; i < path->tx_frame_count; i++) {
 		struct tbv_data_frame *f = &path->tx_frames[i];
