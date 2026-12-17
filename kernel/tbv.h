@@ -246,6 +246,13 @@ struct tbv_path {
 	atomic64_t data_rx_canceled;
 	/* Frames of a started raw stream kept by a cancel (2026-12-17). */
 	atomic64_t tx_raw_cancel_kept;
+	/*
+	 * Data frames counted in data_tx_enqueued that ended without being
+	 * counted in data_tx_completed (cancel, failed post, ring cancel,
+	 * path flush), 2026-12-18: enqueued - completed - dropped = frames
+	 * still queued or on the ring.
+	 */
+	atomic64_t data_tx_dropped;
 	atomic64_t data_rx_credit_sent;
 	atomic64_t data_rx_credit_send_error;
 	atomic64_t data_rx_repost_failed;

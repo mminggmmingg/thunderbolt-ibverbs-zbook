@@ -478,9 +478,10 @@ static int tbv_debugfs_peers_show(struct seq_file *s, void *unused)
 				   atomic64_read(&rail->path.data_rx_credit_send_error),
 				   atomic64_read(&rail->path.data_rx_repost_failed),
 				   rail->path.rx_data_credit_pending);
-			seq_printf(s, "    tx_raw_cancel_kept=%lld rx_raw_pending=%u\n",
+			seq_printf(s, "    tx_raw_cancel_kept=%lld rx_raw_pending=%u data_tx_dropped=%lld\n",
 				   atomic64_read(&rail->path.tx_raw_cancel_kept),
-				   rail->path.rx_raw_pending);
+				   rail->path.rx_raw_pending,
+				   atomic64_read(&rail->path.data_tx_dropped));
 			seq_printf(s,
 				   "    tx_poll enabled=%u calls=%lld completed=%lld\n",
 				   rail->path.tx_poll_enabled,

@@ -2062,7 +2062,8 @@ static u32 tbv_rail_pending_data_frames(struct tbv_rail *rail)
 	s64 pending;
 
 	pending = atomic64_read(&path->data_tx_enqueued) -
-		  atomic64_read(&path->data_tx_completed);
+		  atomic64_read(&path->data_tx_completed) -
+		  atomic64_read(&path->data_tx_dropped);
 	if (pending <= 0)
 		return 0;
 	if (pending > U32_MAX)
@@ -2261,7 +2262,8 @@ static void tbv_native_control_path_score(struct tbv_path *path,
 	u32 reserved;
 
 	data_pending = atomic64_read(&path->data_tx_enqueued) -
-		       atomic64_read(&path->data_tx_completed);
+		       atomic64_read(&path->data_tx_completed) -
+		       atomic64_read(&path->data_tx_dropped);
 	control_pending = atomic64_read(&path->control_tx_enqueued) -
 			  atomic64_read(&path->control_tx_completed);
 

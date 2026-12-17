@@ -207,6 +207,8 @@ struct tbv_tx_packet {
 	bool raw_stream_start;
 	bool raw_stream_end;
 	bool raw_stream_counted;
+	/* Counted in path->data_tx_enqueued, not yet completed or dropped. */
+	bool enq_counted;
 	bool eth;	/* queued on tx_eth_queue (tbv over ether) */
 	/* stage != NULL: buf 없음, 머리(stage_hdr_len 바이트)는 control_buf 에, 나머지는 스테이징 때 stage() 로 */
 	tbv_path_tx_stage_fn stage;
@@ -301,6 +303,11 @@ static void tbv_path_tx_packet_release(struct tbv_tx_packet *packet, int status)
 {
 	struct tbv_path *path = packet->path;
 	unsigned long flags;
+
+	if (packet->enq_counted) {
+		packet->enq_counted = false;
+		atomic64_inc(&path->data_tx_dropped);
+	}
 
 	if (packet->zcopy && packet->unmap_dma) {
 		struct device *dma_dev = tb_ring_dma_device(path->tx_ring);
@@ -889,6 +896,7 @@ static void tbv_path_tx_complete(struct tb_ring *ring, struct ring_frame *frame,
 					&path->control_tx_queue_max_ms, age_ms);
 			} else {
 				atomic64_inc(&path->data_tx_completed);
+				packet->enq_counted = false;
 			}
 		}
 	if (packet) {
@@ -1167,8 +1175,10 @@ static void tbv_path_zcopy_tx_complete(struct tb_ring *ring,
 		else
 			atomic64_inc(&state->data_tx_completed);
 	}
-	if (!canceled)
+	if (!canceled) {
 		atomic64_inc(&path->data_tx_completed);
+		packet->enq_counted = false;
+	}
 
 	tbv_path_finish_raw_stream_if_needed(path, packet);
 	tbv_path_tx_packet_release(packet, canceled ? -ECANCELED : 0);
@@ -1972,6 +1982,7 @@ static int tbv_path_enqueue_data(struct tbv_path *path,
 	list_add_tail(&packet->node, &path->tx_data_queue);
 	path->tx_data_queued++;
 	atomic64_inc(&path->data_tx_enqueued);
+	packet->enq_counted = true;
 	spin_unlock_irqrestore(&path->tx_lock, flags);
 
 	if (!defer_schedule)
@@ -2014,6 +2025,7 @@ static int tbv_path_enqueue_data_list(struct tbv_path *path,
 		packet->queued = true;
 		path->tx_data_queued++;
 		atomic64_inc(&path->data_tx_enqueued);
+		packet->enq_counted = true;
 		first = false;
 	}
 	list_splice_tail_init(packets, &path->tx_data_queue);
@@ -2051,6 +2063,7 @@ static int tbv_path_enqueue_reserved_data_list(struct tbv_path *path,
 		packet->queued = true;
 		path->tx_data_queued++;
 		atomic64_inc(&path->data_tx_enqueued);
+		packet->enq_counted = true;
 		first = false;
 	}
 	list_splice_tail_init(packets, &path->tx_data_queue);
@@ -2538,6 +2551,8 @@ int tbv_path_send_eth_frames(struct tbv_path *path, u32 total_len,
 		ret = -ENOBUFS;
 		goto err;
 	}
+	list_for_each_entry(packet, &frames, node)
+		packet->enq_counted = true;
 	list_splice_tail_init(&frames, &path->tx_eth_queue);
 	path->tx_eth_queued += n;
 	atomic64_add(n, &path->data_tx_enqueued);
