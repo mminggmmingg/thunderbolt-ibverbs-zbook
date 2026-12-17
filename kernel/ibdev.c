@@ -157,6 +157,20 @@ MODULE_PARM_DESC(raw_stripe_links_gate,
  * counter without entering the kernel, so only a caller that enters the
  * kernel while it waits (ibv_cmd_poll_cq) gets this; others are unchanged.
  */
+/*
+ * 2026-12-18 (test): a small native send and a control frame (ACK) take a
+ * reference on their rail without state->lock when it is ready: the send
+ * uses its QP's own rail (what the locked selection returns), the ACK the
+ * path its frame arrived on (the locked selection picks the least loaded
+ * one). In a TP exchange both ranks post while the peer's message arrives,
+ * so the RX work sending the ACK and the post wait for each other on the
+ * global lock (lock_*_contended counters). Default N.
+ */
+static bool path_select_nolock;
+module_param(path_select_nolock, bool, 0644);
+MODULE_PARM_DESC(path_select_nolock,
+		 "Small native sends and ACKs pick their path without the global state lock (own rail / arrival path). Default N; read per post (test, 2026-12-18).");
+
 static bool busy_poll_cq = true;
 module_param(busy_poll_cq, bool, 0644);
 MODULE_PARM_DESC(busy_poll_cq,
@@ -2045,6 +2059,32 @@ static bool tbv_rail_get_data_ready_locked(struct tbv_rail *rail)
 
 	refcount_inc(&rail->refcnt);
 	return true;
+}
+
+/*
+ * A reference on a ready rail without state->lock (path_select_nolock): the
+ * caller keeps the rail's memory alive (a QP's own rail, or the path a frame
+ * arrived on), so only the count can have dropped to zero.
+ */
+static bool tbv_rail_get_data_ready_nolock(struct tbv_rail *rail)
+{
+	if (!tbv_rail_data_ready(rail) || READ_ONCE(rail->removing))
+		return false;
+	return refcount_inc_not_zero(&rail->refcnt);
+}
+
+/* state->lock, counting the times it was busy and the ns spent waiting. */
+static void tbv_state_lock_counted(struct tbv_state *state,
+				   atomic64_t *contended, atomic64_t *wait_ns)
+{
+	u64 t0;
+
+	if (mutex_trylock(&state->lock))
+		return;
+	t0 = ktime_get_ns();
+	mutex_lock(&state->lock);
+	atomic64_inc(contended);
+	atomic64_add(ktime_get_ns() - t0, wait_ns);
 }
 
 static bool tbv_rail_get_apple_data_ready_locked(struct tbv_rail *rail)
@@ -5102,8 +5142,17 @@ static int tbv_native_send_ctx_post_frames(struct tbv_send_ctx *ctx,
 						     &tqp->owner->data_wr_stripe_lanes_bytes);
 				}
 			}
+			if (!npaths && READ_ONCE(path_select_nolock) &&
+			    tqp->rail->peer->backend == TBV_BACKEND_NATIVE &&
+			    tbv_rail_get_data_ready_nolock(tqp->rail)) {
+				paths[0] = &tqp->rail->path;
+				npaths = 1;
+				atomic64_inc(&tqp->owner->path_select_nolock_used);
+			}
 			if (!npaths) {
-				mutex_lock(&tqp->owner->lock);
+				tbv_state_lock_counted(tqp->owner,
+						       &tqp->owner->lock_post_contended,
+						       &tqp->owner->lock_post_wait_ns);
 				paths[0] =
 					tbv_select_native_data_path_for_qp_locked(tqp);
 				npaths = paths[0] ? 1 : 0;
@@ -5839,7 +5888,13 @@ static int tbv_post_send_one(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 
 	tbv_qp_queue_send(tqp, ctx);
 	tbv_send_ctx_get(ctx);
-	ret = tbv_native_send_ctx_post_frames(ctx, TBV_SEND_POST_INITIAL);
+	{
+		const u64 tf = ktime_get_ns();
+
+		ret = tbv_native_send_ctx_post_frames(ctx, TBV_SEND_POST_INITIAL);
+		atomic64_add(ktime_get_ns() - tf,
+			     &tqp->owner->data_wr_post_frames_ns);
+	}
 	if (ret) {
 		if (tbv_qp_unqueue_send(tqp, ctx)) {
 			if (credit_consumed)
@@ -5875,18 +5930,20 @@ static int tbv_post_send(struct ib_qp *qp, const struct ib_send_wr *wr,
 {
 	struct tbv_qp *tqp = container_of(qp, struct tbv_qp, base);
 	const struct ib_send_wr *cur;
-	int ret;
+	const u64 t0 = ktime_get_ns();
+	int ret = 0;
 
 	for (cur = wr; cur; cur = cur->next) {
 		ret = tbv_post_send_one(tqp, cur);
 		if (ret) {
 			if (bad_wr)
 				*bad_wr = cur;
-			return ret;
+			break;
 		}
 	}
-
-	return 0;
+	atomic64_inc(&tqp->owner->data_wr_post_calls);
+	atomic64_add(ktime_get_ns() - t0, &tqp->owner->data_wr_post_ns);
+	return ret;
 }
 
 static int tbv_validate_recv_sge(struct tbv_qp *tqp, const struct ib_sge *sge)
@@ -6485,12 +6542,19 @@ static int tbv_send_control_frame_on_qp(struct tbv_qp *tqp,
 					const void *frame, u32 len)
 {
 	struct tbv_state *state = tqp->owner;
-	struct tbv_path *path;
+	struct tbv_path *path = NULL;
 	int ret;
 
-	mutex_lock(&state->lock);
-	path = tbv_select_native_control_path_for_qp_locked(tqp, rx_path);
-	mutex_unlock(&state->lock);
+	if (rx_path && READ_ONCE(path_select_nolock) &&
+	    tbv_rail_get_data_ready_nolock(rx_path->rail)) {
+		path = rx_path;
+		atomic64_inc(&state->path_select_nolock_used);
+	} else {
+		tbv_state_lock_counted(state, &state->lock_ctrl_contended,
+				       &state->lock_ctrl_wait_ns);
+		path = tbv_select_native_control_path_for_qp_locked(tqp, rx_path);
+		mutex_unlock(&state->lock);
+	}
 	if (!path)
 		return -ENOTCONN;
 

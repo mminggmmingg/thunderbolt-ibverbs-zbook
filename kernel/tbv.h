@@ -571,6 +571,20 @@ struct tbv_state {
 	atomic64_t data_wr_stripe_lanes_bytes;
 	atomic64_t data_wr_stripe_gated;
 	atomic64_t data_wr_stripe_gated_bytes;
+	/*
+	 * 2026-12-18, readable without root (hw_counters): native post_send
+	 * calls and the ns they took (whole call / frame posting part), and
+	 * how often the state lock was busy when a post or a control frame
+	 * (ACK) picked its path, with the ns spent waiting for it.
+	 */
+	atomic64_t data_wr_post_calls;
+	atomic64_t data_wr_post_ns;
+	atomic64_t data_wr_post_frames_ns;
+	atomic64_t lock_post_contended;
+	atomic64_t lock_post_wait_ns;
+	atomic64_t lock_ctrl_contended;
+	atomic64_t lock_ctrl_wait_ns;
+	atomic64_t path_select_nolock_used;
 	/* dma-buf MRs also mapped for another NHI, and failed attempts. */
 	atomic64_t dmabuf_alt_map;
 	atomic64_t dmabuf_alt_map_fail;

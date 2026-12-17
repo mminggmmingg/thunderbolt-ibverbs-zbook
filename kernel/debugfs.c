@@ -156,6 +156,22 @@ static int tbv_debugfs_summary_show(struct seq_file *s, void *unused)
 		   atomic64_read(&state->data_wr_stripe_gated));
 	seq_printf(s, "data_wr_stripe_gated_bytes: %lld\n",
 		   atomic64_read(&state->data_wr_stripe_gated_bytes));
+	seq_printf(s, "data_wr_post_calls: %lld\n",
+		   atomic64_read(&state->data_wr_post_calls));
+	seq_printf(s, "data_wr_post_ns: %lld\n",
+		   atomic64_read(&state->data_wr_post_ns));
+	seq_printf(s, "data_wr_post_frames_ns: %lld\n",
+		   atomic64_read(&state->data_wr_post_frames_ns));
+	seq_printf(s, "lock_post_contended: %lld\n",
+		   atomic64_read(&state->lock_post_contended));
+	seq_printf(s, "lock_post_wait_ns: %lld\n",
+		   atomic64_read(&state->lock_post_wait_ns));
+	seq_printf(s, "lock_ctrl_contended: %lld\n",
+		   atomic64_read(&state->lock_ctrl_contended));
+	seq_printf(s, "lock_ctrl_wait_ns: %lld\n",
+		   atomic64_read(&state->lock_ctrl_wait_ns));
+	seq_printf(s, "path_select_nolock_used: %lld\n",
+		   atomic64_read(&state->path_select_nolock_used));
 	seq_printf(s, "dmabuf_alt_map: %lld\n",
 		   atomic64_read(&state->dmabuf_alt_map));
 	seq_printf(s, "dmabuf_alt_map_fail: %lld\n",
