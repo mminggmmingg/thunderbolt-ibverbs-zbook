@@ -1588,6 +1588,36 @@ static void tbv_qp_note_read_resp_sent(struct tbv_qp *tqp,
 	spin_unlock_irqrestore(&tqp->lock, flags);
 }
 
+/*
+ * True when every send queued before `send` on the QP is acknowledged
+ * (2026-12-17). A SEND striped over the lanes of both cables may only go
+ * then: with several in flight, all striped over four paths on two NHIs,
+ * one path ran two 32 MiB messages ahead, the receiver's reorder buffer
+ * (64 MiB) overflowed, the striped raw SENDs were retransmitted and tbe0
+ * stopped (dsr bw BIDI 32 MiB x 3 in flight; f8e0913, two lanes on one NHI,
+ * did not fail the same test 5 times). A send posted behind an
+ * unacknowledged one keeps its own cable's lanes, as f8e0913 did.
+ */
+static bool tbv_qp_send_nothing_earlier_unacked(struct tbv_qp *tqp,
+						struct tbv_send_ctx *send)
+{
+	struct tbv_send_ctx *pos;
+	unsigned long flags;
+	bool ok = false;
+
+	spin_lock_irqsave(&tqp->lock, flags);
+	list_for_each_entry(pos, &tqp->pending_sends, node) {
+		if (pos == send) {
+			ok = true;
+			break;
+		}
+		if (!pos->ready)
+			break;
+	}
+	spin_unlock_irqrestore(&tqp->lock, flags);
+	return ok;
+}
+
 static bool tbv_qp_unqueue_send(struct tbv_qp *tqp, struct tbv_send_ctx *send)
 {
 	struct tbv_send_ctx *pos;
@@ -4974,10 +5004,14 @@ static int tbv_native_send_ctx_post_frames(struct tbv_send_ctx *ctx,
 				       (TBV_NATIVE_DATA_FRAME_SIZE - 1)) == 0;
 
 			if (stripe) {
+				/* Both cables only with nothing earlier in flight. */
+				const bool all_links =
+					READ_ONCE(raw_stripe_links) &&
+					tbv_qp_send_nothing_earlier_unacked(tqp, ctx);
+
 				mutex_lock(&tqp->owner->lock);
 				npaths = tbv_collect_native_data_paths_for_qp_locked(
-					tqp, paths, ARRAY_SIZE(paths),
-					READ_ONCE(raw_stripe_links));
+					tqp, paths, ARRAY_SIZE(paths), all_links);
 				mutex_unlock(&tqp->owner->lock);
 				npaths = tbv_keep_paths_mapped_for_mr(
 					tqp, paths, npaths, seg0->mr);
