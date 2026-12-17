@@ -1118,6 +1118,10 @@ static bool tbv_path_rx_try_resync(struct tbv_path *path,
 			    path->rx_raw_done, path->rx_raw_remaining,
 			    hdr.psn, (unsigned long long)hdr.frag_offset,
 			    hdr.length);
+	/* The old stream's message: its later frames sat one page off. */
+	if (state && path->rx_raw_pending)
+		tbv_ibdev_rx_raw_broken(state, path->rx_raw_dest_qp,
+					path->rx_raw_psn);
 	tbv_path_rx_start_raw(path, &hdr);
 	return true;
 }

@@ -428,6 +428,8 @@ struct tbv_rx_message {
 	 */
 	unsigned long *placed;
 	struct tbv_mr *placed_mr;
+	/* raw_resync: bumped when the placements are thrown away. */
+	u32 placed_gen;
 };
 
 struct tbv_rx_write {
@@ -8457,6 +8459,47 @@ static void tbv_rx_drop_reorder_msg_locked(struct tbv_state *state,
 	tbv_rx_reorder_free_msg(msg);
 }
 
+/*
+ * raw_resync (2026-12-18): a lane's raw stream for (QP, psn) lost a frame, so
+ * the frames after the loss were placed one page early, at offsets that
+ * pass every check. Throw away every placement of that message (and its
+ * reorder-buffered fragments) so the sender's retransmission writes all of
+ * it again; the placed bitmap would otherwise keep the wrong pages as
+ * "already placed". Called with tqp->rx_lock held.
+ */
+static void tbv_rx_invalidate_placed_locked(struct tbv_state *state,
+					    struct tbv_qp *tqp, u32 psn)
+{
+	struct tbv_rx_message *msg = &tqp->rx_msg;
+	struct tbv_rx_reorder_msg *rmsg;
+
+	psn &= TBV_PSN_MASK;
+	if (msg->active && msg->placed && msg->psn == psn) {
+		bitmap_zero(msg->placed,
+			    DIV_ROUND_UP(msg->total_len,
+					 TBV_NATIVE_DATA_FRAME_SIZE));
+		msg->received = 0;
+		msg->delivered = 0;
+		msg->placed_gen++;
+		atomic64_inc(&state->data_rx_placed_invalidated);
+	}
+	rmsg = tbv_rx_reorder_find(tqp, psn);
+	if (rmsg)
+		tbv_rx_drop_reorder_msg_locked(state, tqp, rmsg);
+}
+
+void tbv_ibdev_rx_raw_broken(struct tbv_state *state, u32 dest_qp, u32 psn)
+{
+	struct tbv_qp *tqp = tbv_qp_get_by_num(state, dest_qp);
+
+	if (!tqp)
+		return;
+	mutex_lock(&tqp->rx_lock);
+	tbv_rx_invalidate_placed_locked(state, tqp, psn);
+	mutex_unlock(&tqp->rx_lock);
+	tbv_qp_put(tqp);
+}
+
 static bool tbv_rx_rnr_matches_locked(const struct tbv_qp *tqp,
 				      u32 src_qp, u32 psn)
 {
@@ -8807,6 +8850,7 @@ static void tbv_rx_send_placed_locked(struct tbv_state *state,
 	struct tbv_mr *mr;
 	u64 dst;
 	u32 copy_len = 0;
+	u32 gen;
 	int ret = 0;
 
 	if (!len || offset % TBV_NATIVE_DATA_FRAME_SIZE ||
@@ -8814,16 +8858,19 @@ static void tbv_rx_send_placed_locked(struct tbv_state *state,
 		pr_warn_ratelimited("native striped fragment rejected qpn=0x%x psn=%u offset=%u len=%u total=%u last=%d\n",
 				    tqp->base.qp_num, psn & TBV_PSN_MASK, offset,
 				    len, total_len, last);
-		mutex_unlock(&tqp->rx_lock);
 		if (READ_ONCE(raw_resync)) {
 			/*
-			 * A shifted raw stream (lost frame): no error ACK, the
-			 * sender retransmits the message after its ACK timeout
-			 * and placement keeps only the fragments it lacks.
+			 * A shifted raw stream (lost frame): earlier frames of
+			 * it may sit one page off, so throw the message's
+			 * placements away; no error ACK, the sender
+			 * retransmits after its ACK timeout and rewrites it.
 			 */
+			tbv_rx_invalidate_placed_locked(state, tqp, psn);
+			mutex_unlock(&tqp->rx_lock);
 			atomic64_inc(&state->data_rx_striped_dropped);
 			return;
 		}
+		mutex_unlock(&tqp->rx_lock);
 		tbv_rx_send_error_ack(state, tqp, rx_path, hdr, psn,
 				      "bad striped fragment", false);
 		return;
@@ -8896,6 +8943,7 @@ static void tbv_rx_send_placed_locked(struct tbv_state *state,
 	tbv_rx_note_active_path(msg, rx_path, offset, len);
 	mr = msg->placed_mr;
 	dst = msg->wqe.addr + offset;
+	gen = msg->placed_gen;
 	if (msg->status == IB_WC_SUCCESS && offset < msg->wqe.length) {
 		copy_len = min_t(u32, len, msg->wqe.length - offset);
 		refcount_inc(&mr->refs);
@@ -8910,8 +8958,12 @@ static void tbv_rx_send_placed_locked(struct tbv_state *state,
 	}
 
 	mutex_lock(&tqp->rx_lock);
-	/* Failed or flushed while this fragment was copied. */
-	if (!msg->active || msg->psn != psn || !msg->placed) {
+	/*
+	 * Failed or flushed while this fragment was copied, or its placements
+	 * were thrown away (raw_resync): the retransmission counts it again.
+	 */
+	if (!msg->active || msg->psn != psn || !msg->placed ||
+	    msg->placed_gen != gen) {
 		mutex_unlock(&tqp->rx_lock);
 		return;
 	}
