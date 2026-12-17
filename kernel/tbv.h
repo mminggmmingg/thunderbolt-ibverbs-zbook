@@ -594,6 +594,15 @@ struct tbv_state {
 	 */
 	atomic64_t data_rx_desc_crc_error;
 	atomic64_t data_rx_desc_overrun;
+	/*
+	 * 2026-12-18 raw_resync: a raw header found where a raw stream still
+	 * expected payload (a frame of the old stream was lost), credits
+	 * returned for frames that failed header parsing (each consumed a
+	 * sender data credit), striped fragments dropped without an error ACK.
+	 */
+	atomic64_t data_rx_raw_resync;
+	atomic64_t data_rx_bad_header_credit;
+	atomic64_t data_rx_striped_dropped;
 	/* dma-buf MRs also mapped for another NHI, and failed attempts. */
 	atomic64_t dmabuf_alt_map;
 	atomic64_t dmabuf_alt_map_fail;
@@ -769,6 +778,7 @@ typedef int (*tbv_path_next_page_fn)(void *ctx, struct device *dma_dev,
 #define TBV_PATH_SEND_CONTROL	BIT(0)
 #define TBV_PATH_SEND_DEFER	BIT(1)
 extern const uuid_t tbv_native_service_uuid;
+extern bool raw_resync;	/* path.c, 2026-12-18 */
 
 int tbv_config_parse(struct tbv_config *cfg, const char *compat,
 		     const char *profile, const char *tbnet,

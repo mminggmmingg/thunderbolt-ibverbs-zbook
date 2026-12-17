@@ -8021,7 +8021,7 @@ static void tbv_rx_send_error_ack(struct tbv_state *state, struct tbv_qp *tqp,
 	 * as "offset". Now the fragment's own offset and length, the lane it
 	 * came on and that lane's raw-stream state.
 	 */
-	pr_warn_ratelimited("native SEND %s qpn=0x%x src_qp=0x%x psn=%u opcode=%u imm=0x%x frag_offset=%llu len=%u flags=0x%x expected_psn=%u path=%s rail=%u raw: pending=%u base=%llu done=%u remaining=%u psn=%u\n",
+	pr_warn_ratelimited("native SEND %s qpn=0x%x src_qp=0x%x psn=%u opcode=%u total=%u frag_offset=%llu len=%u flags=0x%x expected_psn=%u path=%s rail=%u raw: pending=%u base=%llu done=%u remaining=%u psn=%u\n",
 			    reason, tqp->base.qp_num, hdr->src_qp,
 			    psn & TBV_PSN_MASK, hdr->opcode, hdr->imm_data,
 			    (unsigned long long)hdr->frag_offset, hdr->length,
@@ -8815,6 +8815,15 @@ static void tbv_rx_send_placed_locked(struct tbv_state *state,
 				    tqp->base.qp_num, psn & TBV_PSN_MASK, offset,
 				    len, total_len, last);
 		mutex_unlock(&tqp->rx_lock);
+		if (READ_ONCE(raw_resync)) {
+			/*
+			 * A shifted raw stream (lost frame): no error ACK, the
+			 * sender retransmits the message after its ACK timeout
+			 * and placement keeps only the fragments it lacks.
+			 */
+			atomic64_inc(&state->data_rx_striped_dropped);
+			return;
+		}
 		tbv_rx_send_error_ack(state, tqp, rx_path, hdr, psn,
 				      "bad striped fragment", false);
 		return;

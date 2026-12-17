@@ -178,6 +178,12 @@ static int tbv_debugfs_summary_show(struct seq_file *s, void *unused)
 		   atomic64_read(&state->data_rx_desc_crc_error));
 	seq_printf(s, "data_rx_desc_overrun: %lld\n",
 		   atomic64_read(&state->data_rx_desc_overrun));
+	seq_printf(s, "data_rx_raw_resync: %lld\n",
+		   atomic64_read(&state->data_rx_raw_resync));
+	seq_printf(s, "data_rx_bad_header_credit: %lld\n",
+		   atomic64_read(&state->data_rx_bad_header_credit));
+	seq_printf(s, "data_rx_striped_dropped: %lld\n",
+		   atomic64_read(&state->data_rx_striped_dropped));
 	seq_printf(s, "dmabuf_alt_map: %lld\n",
 		   atomic64_read(&state->dmabuf_alt_map));
 	seq_printf(s, "dmabuf_alt_map_fail: %lld\n",
