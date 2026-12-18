@@ -590,10 +590,14 @@ struct tbv_state {
 	/*
 	 * 2026-12-18: RX descriptors the NHI marked CRC error / buffer overrun
 	 * (tbv did not look at them before; such a frame in a raw stream
-	 * shifts the stream). Counted and logged, still processed as before.
+	 * shifts the stream). Counted and logged; since test9 (rx_drop_flagged,
+	 * default Y) such a frame is dropped as lost (data_rx_desc_flag_dropped)
+	 * instead of being processed: a CRC-flagged full-length frame used to be
+	 * placed as data (DS41 Gufo answer changed, 2026-12-18 15:26:52).
 	 */
 	atomic64_t data_rx_desc_crc_error;
 	atomic64_t data_rx_desc_overrun;
+	atomic64_t data_rx_desc_flag_dropped;
 	/*
 	 * 2026-12-18 raw_resync: a raw header found where a raw stream still
 	 * expected payload (a frame of the old stream was lost), credits

@@ -133,6 +133,23 @@ module_param_named(raw_resync, tbv_raw_resync, bool, 0644);
 MODULE_PARM_DESC(raw_resync,
 		 "Recover from a lost raw-stream frame: a frame carrying a tbv header ends the stream, the broken message is invalidated (striped) or failed (in order), unparsable payload frames return their credit, bad striped fragments get no error ACK. Default Y; read per frame (2026-12-18).");
 
+/*
+ * 2026-12-18 test9: an RX descriptor the NHI marked RING_DESC_CRC_ERROR or
+ * RING_DESC_BUFFER_OVERRUN carries untrustworthy contents. Before, such a
+ * frame was only counted and then processed: a full-length (4096 B)
+ * CRC-flagged raw payload frame was placed as data, silently (B 15:26:52,
+ * one Gufo answer changed). With Y it is treated as LOST: never placed or
+ * parsed for its contents; inside a raw stream the stream ends and the
+ * message is reported broken (striped: invalidated, the sender's retransmit
+ * rewrites it; in order: failed, fail-stop); its RX data credit is returned
+ * as if it had been processed. Meant together with raw_resync=Y (the frames
+ * after a dropped raw header are then dropped with their credit).
+ */
+static bool rx_drop_flagged = true;
+module_param(rx_drop_flagged, bool, 0644);
+MODULE_PARM_DESC(rx_drop_flagged,
+		 "Drop RX frames whose NHI descriptor reports CRC error or buffer overrun as lost (raw stream ends, message invalidated/failed, credit returned). Default Y; N = process them as data like before test9 (2026-12-18).");
+
 static bool raw_stripe_equal = true;
 module_param(raw_stripe_equal, bool, 0644);
 MODULE_PARM_DESC(raw_stripe_equal,
@@ -1249,6 +1266,34 @@ static void tbv_path_zcopy_tx_complete(struct tb_ring *ring,
 	tbv_path_schedule_tx(path);
 }
 
+/*
+ * RX data credit for a frame dropped because of its descriptor flags: the
+ * same answer the processing below would have given, without acting on the
+ * contents. The sender spent one credit on every frame of an opcode that
+ * consumes credit (tbv_native_data_consumes_rx_credit) and on every
+ * headerless raw payload frame; PATH_CREDIT and ACK frames cost nothing.
+ * Corrupted contents can mislead the parse; the error is at most one credit
+ * either way. A dropped PATH_CREDIT frame loses the credits it carried until
+ * the peer's next cumulative credit frame (F_CREDIT_CUM) brings them back
+ * (tbv_path_credit_from_frame counts the gap as recovered).
+ * Call before the raw stream is ended (reads rx_raw_pending).
+ */
+static u32 tbv_path_rx_flagged_credit(struct tbv_path *path, const void *buf,
+				      u32 len)
+{
+	struct tbv_native_data_header hdr;
+
+	if (len > TBV_DATA_FRAME_SIZE)
+		return 0;	/* processing would count it bad, no credit */
+	if (!tbv_native_data_parse_header(buf, len, &hdr))
+		return tbv_native_data_consumes_rx_credit(hdr.opcode) ? 1 : 0;
+	if (path->rx_raw_pending)
+		return 1;	/* a raw payload frame */
+	if (READ_ONCE(tbv_raw_resync) && len > TBV_NATIVE_DATA_HDR_SIZE)
+		return 1;	/* as the bad_header_credit path below */
+	return 0;
+}
+
 static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
 				 bool canceled)
 {
@@ -1260,6 +1305,7 @@ static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
 	u32 return_rx_credits = 0;
 	u32 add_remote_credits = 0;
 	bool was_raw_payload;
+	bool drop_flagged = false;
 
 	if (canceled) {
 		if (state)
@@ -1278,11 +1324,31 @@ static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
 			atomic64_inc(frame->flags & RING_DESC_CRC_ERROR ?
 					     &state->data_rx_desc_crc_error :
 					     &state->data_rx_desc_overrun);
-		pr_warn_ratelimited("tbv RX descriptor flags 0x%x len=%u ring=%s raw_pending=%u remaining=%u\n",
+		/* The Apple backend keeps its own framing: left as before. */
+		drop_flagged = state && READ_ONCE(rx_drop_flagged) &&
+			       !(path->rail && path->rail->peer &&
+				 path->rail->peer->backend ==
+				 TBV_BACKEND_APPLE);
+		pr_warn_ratelimited("tbv RX descriptor flags 0x%x len=%u ring=%s raw_pending=%u remaining=%u dropped=%d\n",
 				    frame->flags, len,
 				    dev_name(tb_ring_dma_device(ring)),
 				    path->rx_raw_pending,
-				    path->rx_raw_remaining);
+				    path->rx_raw_remaining, drop_flagged);
+	}
+	if (drop_flagged) {
+		/* Lost frame: credit first (reads rx_raw_pending), then end the stream. */
+		return_rx_credits = tbv_path_rx_flagged_credit(path, f->buf, len);
+		atomic64_inc(&state->data_rx_desc_flag_dropped);
+		if (path->rx_raw_pending) {
+			const u32 qpn = path->rx_raw_dest_qp;
+			const u32 psn = path->rx_raw_psn;
+
+			atomic64_inc(&state->data_rx_raw_resync);
+			path->rx_raw_pending = false;
+			path->rx_raw_remaining = 0;
+			tbv_ibdev_rx_raw_broken(state, path, qpn, psn);
+		}
+		goto repost;
 	}
 	was_raw_payload = path->rx_raw_pending;
 	if (was_raw_payload && state && READ_ONCE(tbv_raw_resync) &&
@@ -1367,6 +1433,7 @@ static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
 		atomic64_inc(&state->data_rx_bad_frame);
 	}
 
+repost:
 	if (path->state == TBV_PATH_RING_STARTED ||
 	    path->state == TBV_PATH_TUNNEL_ENABLED) {
 		int ret = tbv_path_post_rx_frame(f);
