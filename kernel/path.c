@@ -148,7 +148,7 @@ MODULE_PARM_DESC(raw_resync,
 static bool rx_drop_flagged = true;
 module_param(rx_drop_flagged, bool, 0644);
 MODULE_PARM_DESC(rx_drop_flagged,
-		 "Drop RX frames whose NHI descriptor reports CRC error or buffer overrun as lost (raw stream ends, message invalidated/failed, credit returned). Default Y; N = process them as data like before test9 (2026-12-18).");
+		 "Drop RX frames whose NHI descriptor reports CRC error or buffer overrun as lost (raw stream ends, message invalidated/failed, credit returned). Only acts while raw_resync=Y. Default Y; N = process them as data like before test9 (2026-12-18).");
 
 static bool raw_stripe_equal = true;
 module_param(raw_stripe_equal, bool, 0644);
@@ -1325,7 +1325,14 @@ static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
 					     &state->data_rx_desc_crc_error :
 					     &state->data_rx_desc_overrun);
 		/* The Apple backend keeps its own framing: left as before. */
+		/*
+		 * Only together with raw_resync: the frames after a dropped
+		 * raw-stream frame get their credit back only on that path
+		 * (review of 602ac3f: with raw_resync=N a drop would leak up
+		 * to a sub-stream's worth of credits and stop large streams).
+		 */
 		drop_flagged = state && READ_ONCE(rx_drop_flagged) &&
+			       READ_ONCE(tbv_raw_resync) &&
 			       !(path->rail && path->rail->peer &&
 				 path->rail->peer->backend ==
 				 TBV_BACKEND_APPLE);
@@ -1343,6 +1350,11 @@ static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
 			const u32 qpn = path->rx_raw_dest_qp;
 			const u32 psn = path->rx_raw_psn;
 
+			pr_warn_ratelimited("native raw stream broken: flagged frame dropped (psn=%u qp=0x%x base=%u done=%u remaining=%u len=%u flags=0x%x)\n",
+					    psn, qpn, path->rx_raw_frag_base,
+					    path->rx_raw_done,
+					    path->rx_raw_remaining, len,
+					    frame->flags);
 			atomic64_inc(&state->data_rx_raw_resync);
 			path->rx_raw_pending = false;
 			path->rx_raw_remaining = 0;
