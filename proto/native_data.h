@@ -11,6 +11,13 @@
 #define TBV_NATIVE_DATA_MAX_PAYLOAD \
 	(TBV_NATIVE_DATA_FRAME_SIZE - TBV_NATIVE_DATA_HDR_SIZE)
 #define TBV_NATIVE_DATA_MAX_MSG_SIZE	(16u * 1024u * 1024u)
+/*
+ * A dma-buf SEND/WRITE goes as raw sub-streams of at most 2 MiB each
+ * (2026-12-16), so its message may exceed MAX_MSG_SIZE up to this, to a peer
+ * that advertised TBV_NATIVE_WIRE_CAP_RAW_SUB. Every other message (copied
+ * frames, READ) keeps MAX_MSG_SIZE.
+ */
+#define TBV_NATIVE_DATA_MAX_RAW_MSG_SIZE	(64u * 1024u * 1024u)
 #define TBV_NATIVE_DATA_CREDIT_BATCH	32u
 #define TBV_NATIVE_DATA_MAX_FRAGS \
 	((TBV_NATIVE_DATA_MAX_MSG_SIZE + TBV_NATIVE_DATA_MAX_PAYLOAD - 1u) / \
@@ -49,6 +56,23 @@ enum tbv_native_data_flag {
 	 * that advertised TBV_NATIVE_WIRE_CAP_CREDIT_CUM.
 	 */
 	TBV_NATIVE_DATA_F_CREDIT_CUM = 1u << 3,
+	/*
+	 * Raw (sub-)stream header only (2026-12-16): the message's sub-streams
+	 * go over several lanes, so they may arrive out of order. The receiver
+	 * places each 4096 B fragment at its offset and completes the message
+	 * once every byte arrived. Sent only to a peer that advertised
+	 * TBV_NATIVE_WIRE_CAP_RAW_STRIPE.
+	 */
+	TBV_NATIVE_DATA_F_RAW_STRIPED = 1u << 4,
+	/*
+	 * Receiver-internal only, never on the wire (2026-12-16): set by the
+	 * path layer on a SEND/WRITE fragment it cut out of a raw page stream
+	 * (dma-buf SEND/WRITE). Such fragments are 4096 B and arrive in order
+	 * on one path: SEND takes its in-order receive branch, and both accept
+	 * a message up to TBV_NATIVE_DATA_MAX_RAW_MSG_SIZE. A wire frame that
+	 * carries this bit is a bad header.
+	 */
+	TBV_NATIVE_DATA_F_INT_RAW = 1u << 7,
 };
 
 enum tbv_native_read_ack_status {
@@ -207,7 +231,8 @@ tbv_native_data_raw_payload_header(const struct tbv_native_data_header *stream,
 				  (TBV_NATIVE_DATA_F_LAST |
 				   TBV_NATIVE_DATA_F_SOLICITED);
 	payload->length = payload_len;
-	payload->frag_offset = done;
+	/* A sub-stream starts at the header's frag_offset (0 for one stream). */
+	payload->frag_offset = stream->frag_offset + done;
 	return 0;
 }
 

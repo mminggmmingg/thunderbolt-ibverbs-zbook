@@ -33,8 +33,9 @@ static int tbv_debugfs_summary_show(struct seq_file *s, void *unused)
 	seq_printf(s, "native_same_peer_multicable: %s\n",
 		   !state->cfg.native_enabled ||
 		   !state->native_control_registered ? "off" :
-		   state->native_control_source_aware ? "enabled" :
-						       "limited");
+		   state->native_control_source_aware ||
+		   state->native_control_ids ? "enabled" : "limited");
+	seq_printf(s, "native_host_id: %16phN\n", state->native_host_id);
 	seq_printf(s, "native_legacy_ambiguous_limited: %lld\n",
 		   atomic64_read(&state->native_legacy_ambiguous_limited));
 	seq_printf(s, "configured_links: %u\n", tbv_link_count(state));
@@ -145,6 +146,54 @@ static int tbv_debugfs_summary_show(struct seq_file *s, void *unused)
 		   atomic64_read(&state->data_wr_copied));
 	seq_printf(s, "data_wr_zcopy: %lld\n",
 		   atomic64_read(&state->data_wr_zcopy));
+	seq_printf(s, "data_wr_stripe_links: %lld\n",
+		   atomic64_read(&state->data_wr_stripe_links));
+	seq_printf(s, "data_wr_stripe_lanes: %lld\n",
+		   atomic64_read(&state->data_wr_stripe_lanes));
+	seq_printf(s, "data_wr_stripe_lanes_bytes: %lld\n",
+		   atomic64_read(&state->data_wr_stripe_lanes_bytes));
+	seq_printf(s, "data_wr_stripe_gated: %lld\n",
+		   atomic64_read(&state->data_wr_stripe_gated));
+	seq_printf(s, "data_wr_stripe_gated_bytes: %lld\n",
+		   atomic64_read(&state->data_wr_stripe_gated_bytes));
+	seq_printf(s, "data_wr_post_calls: %lld\n",
+		   atomic64_read(&state->data_wr_post_calls));
+	seq_printf(s, "data_wr_post_ns: %lld\n",
+		   atomic64_read(&state->data_wr_post_ns));
+	seq_printf(s, "data_wr_post_frames_ns: %lld\n",
+		   atomic64_read(&state->data_wr_post_frames_ns));
+	seq_printf(s, "lock_post_contended: %lld\n",
+		   atomic64_read(&state->lock_post_contended));
+	seq_printf(s, "lock_post_wait_ns: %lld\n",
+		   atomic64_read(&state->lock_post_wait_ns));
+	seq_printf(s, "lock_ctrl_contended: %lld\n",
+		   atomic64_read(&state->lock_ctrl_contended));
+	seq_printf(s, "lock_ctrl_wait_ns: %lld\n",
+		   atomic64_read(&state->lock_ctrl_wait_ns));
+	seq_printf(s, "path_select_nolock_used: %lld\n",
+		   atomic64_read(&state->path_select_nolock_used));
+	seq_printf(s, "data_wr_raw_short_mid: %lld\n",
+		   atomic64_read(&state->data_wr_raw_short_mid));
+	seq_printf(s, "data_rx_desc_crc_error: %lld\n",
+		   atomic64_read(&state->data_rx_desc_crc_error));
+	seq_printf(s, "data_rx_desc_overrun: %lld\n",
+		   atomic64_read(&state->data_rx_desc_overrun));
+	seq_printf(s, "data_rx_desc_flag_dropped: %lld\n",
+		   atomic64_read(&state->data_rx_desc_flag_dropped));
+	seq_printf(s, "data_rx_raw_resync: %lld\n",
+		   atomic64_read(&state->data_rx_raw_resync));
+	seq_printf(s, "data_rx_bad_header_credit: %lld\n",
+		   atomic64_read(&state->data_rx_bad_header_credit));
+	seq_printf(s, "data_rx_striped_dropped: %lld\n",
+		   atomic64_read(&state->data_rx_striped_dropped));
+	seq_printf(s, "data_rx_placed_invalidated: %lld\n",
+		   atomic64_read(&state->data_rx_placed_invalidated));
+	seq_printf(s, "data_rx_raw_broken_failed: %lld\n",
+		   atomic64_read(&state->data_rx_raw_broken_failed));
+	seq_printf(s, "dmabuf_alt_map: %lld\n",
+		   atomic64_read(&state->dmabuf_alt_map));
+	seq_printf(s, "dmabuf_alt_map_fail: %lld\n",
+		   atomic64_read(&state->dmabuf_alt_map_fail));
 	seq_printf(s, "data_wr_zcopy_fallback: %lld\n",
 		   atomic64_read(&state->data_wr_zcopy_fallback));
 	seq_printf(s, "data_wr_zcopy_fallback_striping: %lld\n",
@@ -389,9 +438,12 @@ static int tbv_debugfs_peers_show(struct seq_file *s, void *unused)
 	list_for_each_entry(peer, &state->peers, node) {
 		struct tbv_rail *rail;
 
-		seq_printf(s, "peer %u backend=%s rails=%u native_qp_rr_rail_id=%u\n",
+		seq_printf(s, "peer %u backend=%s rails=%u native_qp_rr_rail_id=%u domain=%d remote_host=%16phN\n",
 			   peer->peer_id, tbv_backend_name(peer->backend),
-			   peer->nr_rails, peer->native_qp_rr_rail_id);
+			   peer->nr_rails, peer->native_qp_rr_rail_id,
+			   peer->xd && peer->xd->tb ? peer->xd->tb->index : -1,
+			   peer->remote_host_known ? peer->remote_host_id :
+			   (const u8[16]){ 0 });
 
 		list_for_each_entry(rail, &peer->rails, node) {
 			bool service_ready;
@@ -468,6 +520,10 @@ static int tbv_debugfs_peers_show(struct seq_file *s, void *unused)
 				   atomic64_read(&rail->path.data_rx_credit_send_error),
 				   atomic64_read(&rail->path.data_rx_repost_failed),
 				   rail->path.rx_data_credit_pending);
+			seq_printf(s, "    tx_raw_cancel_kept=%lld rx_raw_pending=%u data_tx_dropped=%lld\n",
+				   atomic64_read(&rail->path.tx_raw_cancel_kept),
+				   rail->path.rx_raw_pending,
+				   atomic64_read(&rail->path.data_tx_dropped));
 			seq_printf(s,
 				   "    tx_poll enabled=%u calls=%lld completed=%lld\n",
 				   rail->path.tx_poll_enabled,

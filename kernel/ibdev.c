@@ -63,7 +63,11 @@ MODULE_IMPORT_NS("DMA_BUF");	/* dma_buf_vmap/vunmap_unlocked (Layer2 RX GPU-dire
  */
 #define TBV_RX_REORDER_MAX_MESSAGES TBV_IBDEV_MAX_QP_WR
 #define TBV_RX_REORDER_MAX_BYTES (64u * 1024u * 1024u)
-#define TBV_RX_REORDER_MAX_FRAGS TBV_NATIVE_DATA_MAX_FRAGS
+/* Up to a 64 MiB raw message in 4096 B fragments (2026-12-16: striped
+ * dma-buf SENDs can be buffered while an earlier message completes). */
+#define TBV_RX_REORDER_MAX_FRAGS \
+	(TBV_NATIVE_DATA_MAX_RAW_MSG_SIZE / TBV_NATIVE_DATA_FRAME_SIZE)
+static_assert(TBV_RX_REORDER_MAX_FRAGS >= TBV_NATIVE_DATA_MAX_FRAGS);
 #define TBV_ACK_HISTORY_SIZE TBV_IBDEV_MAX_QP_WR
 #define TBV_IBDEV_GID_TBL_LEN 8
 #define TBV_APPLE_PENDING_RX_DEFAULT_SLOTS 4096
@@ -119,6 +123,64 @@ MODULE_PARM_DESC(tx_stage_copy,
 
 static uint zcopy_min_bytes;
 module_param(zcopy_min_bytes, uint, 0644);
+/*
+ * 2026-12-16: a dma-buf SEND of at least this many bytes spreads its raw
+ * sub-streams over all of the peer's data lanes (0 = never), so each end
+ * handles its frames on two CPUs. Smaller messages (decode) keep one lane.
+ */
+static uint raw_stripe_min_bytes = 1u << 20;
+module_param(raw_stripe_min_bytes, uint, 0644);
+MODULE_PARM_DESC(raw_stripe_min_bytes,
+		 "dma-buf SENDs of at least this many bytes go over all lanes of the peer (0 = one lane). Read per post.");
+/*
+ * 2026-12-17: such a SEND also uses the lanes of the other links (cables) to
+ * the same host, which the remote side names in native control. Each link is
+ * its own NHI and IOMMU domain, so a dma-buf MR is also mapped for the other
+ * NHIs at registration; a link whose NHI it is not mapped for is left out.
+ */
+/*
+ * 2026-12-18: default N. With Y, DeepSeek Gufo TP=2 prefill hit "bad
+ * striped fragment" and a QP error twice within minutes
+ * (local_analysis/TBV_1218_RNR_RAW_STRIPE_FAIL.md); Gufo gained nothing from
+ * the second cable (GPU-bound prefill). Y only for tests until fixed.
+ */
+static bool raw_stripe_links;
+module_param(raw_stripe_links, bool, 0644);
+MODULE_PARM_DESC(raw_stripe_links,
+		 "Large dma-buf SENDs (raw_stripe_min_bytes) also go over the other links (cables) to the same host. Default N (2026-12-18: striped failure under Gufo, see local_analysis); read per post.");
+/*
+ * 2026-12-17: the other cables only for a send with nothing earlier on its QP
+ * unacknowledged (tbv_qp_send_nothing_earlier_unacked). N is for tests only:
+ * it brings back c85718f's behaviour, whose reorder overflow wedged the link.
+ */
+static bool raw_stripe_links_gate = true;
+module_param(raw_stripe_links_gate, bool, 0644);
+MODULE_PARM_DESC(raw_stripe_links_gate,
+		 "Use the other cables only when nothing earlier on the QP is unacknowledged. Default Y; N only for tests (c85718f behaviour). Read per post.");
+/*
+ * 2026-12-16: poll_cq on an empty CQ handles completed RX frames itself
+ * (tbv_path_rx_busy_poll). The usb4_rdma provider returns 0 from its shared
+ * counter without entering the kernel, so only a caller that enters the
+ * kernel while it waits (ibv_cmd_poll_cq) gets this; others are unchanged.
+ */
+/*
+ * 2026-12-18 (test): a small native send and a control frame (ACK) take a
+ * reference on their rail without state->lock when it is ready: the send
+ * uses its QP's own rail (what the locked selection returns), the ACK the
+ * path its frame arrived on (the locked selection picks the least loaded
+ * one). In a TP exchange both ranks post while the peer's message arrives,
+ * so the RX work sending the ACK and the post wait for each other on the
+ * global lock (lock_*_contended counters). Default N.
+ */
+static bool path_select_nolock;
+module_param(path_select_nolock, bool, 0644);
+MODULE_PARM_DESC(path_select_nolock,
+		 "Small native sends and ACKs pick their path without the global state lock (own rail / arrival path). Default N; read per post (test, 2026-12-18).");
+
+static bool busy_poll_cq = true;
+module_param(busy_poll_cq, bool, 0644);
+MODULE_PARM_DESC(busy_poll_cq,
+		 "poll_cq on an empty CQ polls the native RX rings (busy-poll). Default Y; read per call.");
 MODULE_PARM_DESC(zcopy_min_bytes,
 		 "Minimum native bytes before raw zero-copy streaming is requested; retryable native RC WRITE falls back to framed copies");
 
@@ -358,6 +420,16 @@ struct tbv_rx_message {
 	bool active;
 	bool with_imm;
 	bool solicited;
+	/*
+	 * A striped raw SEND (TBV_NATIVE_DATA_F_RAW_STRIPED, 2026-12-16): its
+	 * 4096 B fragments arrive over several lanes in any order and are placed
+	 * by index. `placed` marks the fragments taken; `received` counts the
+	 * bytes whose copy finished; the WQE's MR is held for the message.
+	 */
+	unsigned long *placed;
+	struct tbv_mr *placed_mr;
+	/* raw_resync: bumped when the placements are thrown away. */
+	u32 placed_gen;
 };
 
 struct tbv_rx_write {
@@ -457,6 +529,13 @@ struct tbv_qp {
 	refcount_t refs;
 	struct completion refs_zero;
 	struct list_head pending_sends;
+	/*
+	 * Native sends taken off pending_sends, in order, waiting for their
+	 * completion (CQE). Only one caller at a time delivers them
+	 * (delivering_sends), so completions keep the order of the send
+	 * queue even when ACKs are handled on several CPUs (2026-12-18).
+	 */
+	struct list_head deliver_sends;
 	struct list_head pending_reads;
 	struct list_head pending_read_resps;
 	struct list_head apple_sq;
@@ -506,6 +585,7 @@ struct tbv_qp {
 	bool rx_rnr_active;
 	bool closing;
 	bool timeout_work_armed;
+	bool delivering_sends;
 	bool apple_tunnel_active;
 	/*
 	 * Apple FA57 frames carry no message sequence. When a message-start
@@ -515,6 +595,8 @@ struct tbv_qp {
 	 */
 	bool apple_rx_discard;
 };
+
+#define TBV_MR_MAX_ALT_MAPS 3
 
 struct tbv_mr {
 	struct ib_mr base;
@@ -534,6 +616,15 @@ struct tbv_mr {
 	u64 dmabuf_offset;		/* reg_user_mr_dmabuf 의 dma-buf 내 시작 오프셋.
 					 * dmabuf_map 은 dma-buf 전체를 0 부터 매핑하므로
 					 * CPU 기록 경로에서 반드시 더해야 한다. */
+	/*
+	 * dma-buf MR (2026-12-17): the same range attached to and mapped for
+	 * the other NHIs (links), so a SEND striped over every link to the
+	 * peer host posts addresses mapped for each path's NHI. umem stays the
+	 * mapping for the registering device.
+	 */
+	struct ib_umem *alt_umems[TBV_MR_MAX_ALT_MAPS];
+	struct device *alt_devs[TBV_MR_MAX_ALT_MAPS];	/* referenced */
+	u32 nr_alt_umems;
 	/* Where the last CPU copy into or out of the umem landed: the sg entry
 	 * and its byte offset within the umem.  The frames of one WR copy at
 	 * increasing offsets, so the next copy starts here instead of walking
@@ -541,7 +632,23 @@ struct tbv_mr {
 	spinlock_t sg_hint_lock;
 	struct scatterlist *sg_hint;
 	size_t sg_hint_base;
+	/* Every TBV_SG_INDEX_STRIDE-th sg entry of a user MR with its byte
+	 * offset in the umem, built at registration and read-only after it
+	 * (2026-12-16). A copy whose offset lies before the hint, or past the
+	 * next mark after it, starts from the nearest mark at or before its
+	 * offset. Without it a WR into the second of three 48 MiB windows of
+	 * one MR walked ~12k entries per message, on both ends. Null for short
+	 * lists (and if the allocation failed: then the walk is as before). */
+	struct tbv_sg_mark *sg_index;
+	u32 sg_index_len;
 };
+
+struct tbv_sg_mark {
+	size_t base;
+	struct scatterlist *sg;
+};
+
+#define TBV_SG_INDEX_STRIDE 64
 
 struct tbv_ah {
 	struct ib_ah base;
@@ -601,6 +708,7 @@ struct tbv_send_ctx {
 	bool apple_window_acquired;
 	bool apple_window_wr_acquired;
 	bool apple_sq_counted;
+	bool cancel_on_deliver;
 	u32 apple_window_frames;
 	struct delayed_work apple_complete_work;
 	int apple_complete_status;
@@ -654,6 +762,19 @@ struct tbv_read_req_work {
 	struct tbv_native_data_header hdr;
 };
 
+/*
+ * Where the last dma-buf lookup of one stream landed (2026-12-16): the
+ * chunks of a WR go in order, so the next lookup continues from here
+ * instead of walking the sg table from its head for every 4 KiB chunk.
+ */
+struct tbv_dma_cursor {
+	const struct tbv_mr *mr;
+	const struct ib_umem *umem;	/* which mapping of the MR */
+	struct scatterlist *sg;
+	unsigned int idx;
+	size_t base;	/* byte offset of sg within the umem's DMA ranges */
+};
+
 struct tbv_send_page_stream {
 	struct tbv_send_segment segs[TBV_IBDEV_MAX_SGE];
 	struct tbv_send_ctx *send;
@@ -662,6 +783,8 @@ struct tbv_send_page_stream {
 	u32 total_len;
 	u32 max_chunk;
 	int nsegs;
+	/* One per mapping of the MR (registering NHI, then the others). */
+	struct tbv_dma_cursor dma_cur[1 + TBV_MR_MAX_ALT_MAPS];
 };
 
 struct tbv_apple_send_fill {
@@ -698,8 +821,10 @@ static int tbv_umem_page_from_addr(struct tbv_mr *mr, u64 addr, u32 max_len,
 				   struct page **page_out,
 				   u32 *page_off_out, u32 *len_out);
 /* Layer2: dma-buf(GPU) MR 의 NHI-매핑 sgt 에서 dma_addr 직접 얻기(dma_map 불필요). */
-static int tbv_umem_dma_from_addr(struct tbv_mr *mr, u64 addr, u32 max_len,
-				  dma_addr_t *dma_out, u32 *len_out);
+static int tbv_umem_dma_from_addr(struct tbv_mr *mr, struct device *dev,
+				  u64 addr, u32 max_len,
+				  dma_addr_t *dma_out, u32 *len_out,
+				  struct tbv_dma_cursor *curs);
 static int tbv_rx_copy_to_wqe(struct tbv_state *state,
 			      const struct tbv_recv_wqe *wqe, u32 offset,
 			      const void *payload, u32 len, u32 *delivered);
@@ -728,8 +853,11 @@ static int tbv_qp_consume_remote_recv_credit(struct tbv_qp *tqp);
 static void tbv_qp_return_remote_recv_credit(struct tbv_qp *tqp);
 static u32 tbv_collect_native_data_paths_for_qp_locked(struct tbv_qp *tqp,
 						       struct tbv_path **paths,
-						       u32 max_paths);
+						       u32 max_paths,
+						       bool all_links);
 static void tbv_release_path_refs(struct tbv_path **paths, u32 path_count);
+static struct ib_umem *tbv_mr_dmabuf_umem_for(struct tbv_mr *mr,
+					      struct device *dev, u32 *slot);
 static int tbv_send_ack(struct tbv_qp *tqp, u32 dest_qp, u32 src_qp,
 			u32 psn, int status);
 static int tbv_send_ack_on_path(struct tbv_qp *tqp,
@@ -911,10 +1039,16 @@ static void tbv_mr_free(struct tbv_mr *mr)
 						&mr->dmabuf_map);
 		mr->dmabuf_vmapped = false;
 	}
+	while (mr->nr_alt_umems) {
+		mr->nr_alt_umems--;
+		ib_umem_release(mr->alt_umems[mr->nr_alt_umems]);
+		put_device(mr->alt_devs[mr->nr_alt_umems]);
+	}
 	if (mr->umem)
 		ib_umem_release(mr->umem);
 	if (mr->owner)
 		atomic_dec(&mr->owner->verbs_mrs);
+	kvfree(mr->sg_index);
 	kfree(mr);
 }
 
@@ -1494,6 +1628,36 @@ static void tbv_qp_note_read_resp_sent(struct tbv_qp *tqp,
 	spin_unlock_irqrestore(&tqp->lock, flags);
 }
 
+/*
+ * True when every send queued before `send` on the QP is acknowledged
+ * (2026-12-17). A SEND striped over the lanes of both cables may only go
+ * then: with several in flight, all striped over four paths on two NHIs,
+ * one path ran two 32 MiB messages ahead, the receiver's reorder buffer
+ * (64 MiB) overflowed, the striped raw SENDs were retransmitted and tbe0
+ * stopped (dsr bw BIDI 32 MiB x 3 in flight; f8e0913, two lanes on one NHI,
+ * did not fail the same test 5 times). A send posted behind an
+ * unacknowledged one keeps its own cable's lanes, as f8e0913 did.
+ */
+static bool tbv_qp_send_nothing_earlier_unacked(struct tbv_qp *tqp,
+						struct tbv_send_ctx *send)
+{
+	struct tbv_send_ctx *pos;
+	unsigned long flags;
+	bool ok = false;
+
+	spin_lock_irqsave(&tqp->lock, flags);
+	list_for_each_entry(pos, &tqp->pending_sends, node) {
+		if (pos == send) {
+			ok = true;
+			break;
+		}
+		if (!pos->ready)
+			break;
+	}
+	spin_unlock_irqrestore(&tqp->lock, flags);
+	return ok;
+}
+
 static bool tbv_qp_unqueue_send(struct tbv_qp *tqp, struct tbv_send_ctx *send)
 {
 	struct tbv_send_ctx *pos;
@@ -1516,8 +1680,23 @@ static bool tbv_qp_unqueue_send(struct tbv_qp *tqp, struct tbv_send_ctx *send)
 	return found;
 }
 
+/*
+ * What a drain took off pending_sends (2026-12-18), counted under tqp->lock:
+ * native drains put the sends on tqp->deliver_sends, where another CPU may
+ * already be delivering them, so callers update counters and the QP state
+ * from this note instead of walking the sends afterwards.
+ */
+struct tbv_drain_note {
+	bool cancel;	/* in: cancel the send's packets before its CQE */
+	u32 drained;
+	u32 errors;
+	u32 rnr_exhausted;
+	u32 timed_out;
+};
+
 static void tbv_qp_drain_ready_sends_locked(struct tbv_qp *tqp,
-					    struct list_head *complete)
+					    struct list_head *complete,
+					    struct tbv_drain_note *note)
 {
 	struct tbv_send_ctx *send;
 
@@ -1531,12 +1710,24 @@ static void tbv_qp_drain_ready_sends_locked(struct tbv_qp *tqp,
 		send->retrying = false;
 		send->rnr_waiting = false;
 		tbv_qp_release_sendq_counted_locked(tqp, &send->sq_counted);
+		if (!note)
+			continue;
+		if (note->cancel)
+			send->cancel_on_deliver = true;
+		note->drained++;
+		if (send->completion_status)
+			note->errors++;
+		if (send->completion_status == -EAGAIN)
+			note->rnr_exhausted++;
+		else if (send->completion_status == -ETIMEDOUT)
+			note->timed_out++;
 	}
 }
 
 static bool tbv_qp_complete_send_ordered(struct tbv_qp *tqp, u32 psn,
 					 int status, struct list_head *complete,
-					 struct tbv_send_ctx **matched_out)
+					 struct tbv_send_ctx **matched_out,
+					 struct tbv_drain_note *note)
 {
 	struct tbv_send_ctx *send;
 	unsigned long flags;
@@ -1566,7 +1757,7 @@ static bool tbv_qp_complete_send_ordered(struct tbv_qp *tqp, u32 psn,
 		return false;
 	}
 
-	tbv_qp_drain_ready_sends_locked(tqp, complete);
+	tbv_qp_drain_ready_sends_locked(tqp, complete, note);
 	spin_unlock_irqrestore(&tqp->lock, flags);
 	return true;
 }
@@ -1637,7 +1828,8 @@ static bool tbv_qp_complete_read_ordered(struct tbv_qp *tqp,
 
 static bool tbv_qp_note_rnr_ack(struct tbv_qp *tqp, u32 psn,
 				struct list_head *complete,
-				struct tbv_send_ctx **matched_out)
+				struct tbv_send_ctx **matched_out,
+				struct tbv_drain_note *note)
 {
 	struct tbv_send_ctx *send, *tmp;
 	unsigned long flags;
@@ -1664,7 +1856,7 @@ static bool tbv_qp_note_rnr_ack(struct tbv_qp *tqp, u32 psn,
 				send->retrying = false;
 				send->rnr_waiting = false;
 			}
-			tbv_qp_drain_ready_sends_locked(tqp, complete);
+			tbv_qp_drain_ready_sends_locked(tqp, complete, note);
 			break;
 		}
 
@@ -1782,7 +1974,9 @@ static void tbv_qp_cancel_read_resps(struct tbv_qp *tqp, struct list_head *flush
 	spin_unlock_irqrestore(&tqp->lock, flags);
 }
 
-static void tbv_qp_flush_sends(struct tbv_qp *tqp, struct list_head *flush)
+static void tbv_qp_deliver_sends(struct tbv_qp *tqp);
+
+static void tbv_qp_flush_sends(struct tbv_qp *tqp)
 {
 	struct tbv_send_ctx *send;
 	unsigned long flags;
@@ -1796,10 +1990,12 @@ static void tbv_qp_flush_sends(struct tbv_qp *tqp, struct list_head *flush)
 		send->pending = false;
 		send->retrying = false;
 		send->rnr_waiting = false;
+		send->cancel_on_deliver = true;
 		tbv_qp_release_sendq_counted_locked(tqp, &send->sq_counted);
 	}
-	list_splice_init(&tqp->pending_sends, flush);
+	list_splice_tail_init(&tqp->pending_sends, &tqp->deliver_sends);
 	spin_unlock_irqrestore(&tqp->lock, flags);
+	tbv_qp_deliver_sends(tqp);
 }
 
 static void tbv_qp_flush_reads(struct tbv_qp *tqp, struct list_head *flush)
@@ -1817,7 +2013,7 @@ static void tbv_qp_flush_reads(struct tbv_qp *tqp, struct list_head *flush)
 static void tbv_cancel_send_ctx_packets(struct tbv_send_ctx *send)
 {
 	struct tbv_qp *tqp;
-	struct tbv_path *paths[TBV_NATIVE_MAX_LANES] = {};
+	struct tbv_path *paths[TBV_NATIVE_MAX_DATA_PATHS] = {};
 	u32 path_count = 0;
 	u32 i;
 
@@ -1837,9 +2033,10 @@ static void tbv_cancel_send_ctx_packets(struct tbv_send_ctx *send)
 		return;
 	}
 
+	/* Every link: a large dma-buf SEND may have gone over all of them. */
 	mutex_lock(&tqp->owner->lock);
 	path_count = tbv_collect_native_data_paths_for_qp_locked(
-		tqp, paths, ARRAY_SIZE(paths));
+		tqp, paths, ARRAY_SIZE(paths), true);
 	mutex_unlock(&tqp->owner->lock);
 
 	if (!path_count) {
@@ -1872,6 +2069,32 @@ static bool tbv_rail_get_data_ready_locked(struct tbv_rail *rail)
 	return true;
 }
 
+/*
+ * A reference on a ready rail without state->lock (path_select_nolock): the
+ * caller keeps the rail's memory alive (a QP's own rail, or the path a frame
+ * arrived on), so only the count can have dropped to zero.
+ */
+static bool tbv_rail_get_data_ready_nolock(struct tbv_rail *rail)
+{
+	if (!tbv_rail_data_ready(rail) || READ_ONCE(rail->removing))
+		return false;
+	return refcount_inc_not_zero(&rail->refcnt);
+}
+
+/* state->lock, counting the times it was busy and the ns spent waiting. */
+static void tbv_state_lock_counted(struct tbv_state *state,
+				   atomic64_t *contended, atomic64_t *wait_ns)
+{
+	u64 t0;
+
+	if (mutex_trylock(&state->lock))
+		return;
+	t0 = ktime_get_ns();
+	mutex_lock(&state->lock);
+	atomic64_inc(contended);
+	atomic64_add(ktime_get_ns() - t0, wait_ns);
+}
+
 static bool tbv_rail_get_apple_data_ready_locked(struct tbv_rail *rail)
 {
 	if (!tbv_rail_apple_data_ready(rail) || rail->removing)
@@ -1887,7 +2110,8 @@ static u32 tbv_rail_pending_data_frames(struct tbv_rail *rail)
 	s64 pending;
 
 	pending = atomic64_read(&path->data_tx_enqueued) -
-		  atomic64_read(&path->data_tx_completed);
+		  atomic64_read(&path->data_tx_completed) -
+		  atomic64_read(&path->data_tx_dropped);
 	if (pending <= 0)
 		return 0;
 	if (pending > U32_MAX)
@@ -2012,19 +2236,11 @@ static void tbv_qp_unbind_rail(struct tbv_qp *tqp)
 	tqp->rail = NULL;
 }
 
-static u32 tbv_collect_native_data_paths_for_qp_locked(struct tbv_qp *tqp,
-						       struct tbv_path **paths,
-						       u32 max_paths)
+static u32 tbv_collect_peer_data_paths_locked(struct tbv_peer *peer,
+					      struct tbv_path **paths,
+					      u32 count, u32 max_paths)
 {
-	struct tbv_peer *peer;
 	struct tbv_rail *rail;
-	u32 count = 0;
-
-	if (!tqp->rail || max_paths == 0)
-		return 0;
-	peer = tqp->rail->peer;
-	if (!peer || peer->backend != TBV_BACKEND_NATIVE)
-		return 0;
 
 	list_for_each_entry(rail, &peer->rails, node) {
 		if (count == max_paths)
@@ -2033,7 +2249,43 @@ static u32 tbv_collect_native_data_paths_for_qp_locked(struct tbv_qp *tqp,
 			continue;
 		paths[count++] = &rail->path;
 	}
+	return count;
+}
 
+/*
+ * The ready data paths of a native QP: its own link's lanes first and, with
+ * all_links (2026-12-17, after donnerkeule 98c9bfa), those of every other
+ * link to the same host, which the remote side names in native control.
+ * Takes a reference on each returned path.
+ */
+static u32 tbv_collect_native_data_paths_for_qp_locked(struct tbv_qp *tqp,
+						       struct tbv_path **paths,
+						       u32 max_paths,
+						       bool all_links)
+{
+	struct tbv_peer *peer;
+	struct tbv_peer *pos;
+	u32 count;
+
+	if (!tqp->rail || max_paths == 0)
+		return 0;
+	peer = tqp->rail->peer;
+	if (!peer || peer->backend != TBV_BACKEND_NATIVE)
+		return 0;
+
+	count = tbv_collect_peer_data_paths_locked(peer, paths, 0, max_paths);
+	if (!all_links || !peer->remote_host_known)
+		return count;
+
+	list_for_each_entry(pos, &peer->state->peers, node) {
+		if (pos == peer || pos->backend != TBV_BACKEND_NATIVE ||
+		    !pos->remote_host_known ||
+		    memcmp(pos->remote_host_id, peer->remote_host_id,
+			   sizeof(pos->remote_host_id)))
+			continue;
+		count = tbv_collect_peer_data_paths_locked(pos, paths, count,
+							   max_paths);
+	}
 	return count;
 }
 
@@ -2058,7 +2310,8 @@ static void tbv_native_control_path_score(struct tbv_path *path,
 	u32 reserved;
 
 	data_pending = atomic64_read(&path->data_tx_enqueued) -
-		       atomic64_read(&path->data_tx_completed);
+		       atomic64_read(&path->data_tx_completed) -
+		       atomic64_read(&path->data_tx_dropped);
 	control_pending = atomic64_read(&path->control_tx_enqueued) -
 			  atomic64_read(&path->control_tx_completed);
 
@@ -2158,6 +2411,38 @@ static void tbv_release_path_refs(struct tbv_path **paths, u32 path_count)
 		if (paths[i])
 			tbv_rail_put(paths[i]->rail);
 	}
+}
+
+/*
+ * Keeps the paths whose NHI the dma-buf MR is mapped for (2026-12-17: links
+ * on another NHI are another IOMMU domain), in order, and drops the
+ * reference of the others. Call without state->lock. Returns the count kept.
+ */
+static u32 tbv_keep_paths_mapped_for_mr(struct tbv_qp *tqp,
+					struct tbv_path **paths, u32 npaths,
+					struct tbv_mr *mr)
+{
+	bool other_link = false;
+	u32 kept = 0;
+	u32 i;
+
+	for (i = 0; i < npaths; i++) {
+		struct tbv_path *p = paths[i];
+		u32 slot;
+
+		if (!p->tx_ring ||
+		    !tbv_mr_dmabuf_umem_for(mr, tb_ring_dma_device(p->tx_ring),
+					    &slot)) {
+			tbv_release_path_refs(&p, 1);
+			continue;
+		}
+		if (p->rail->peer != tqp->rail->peer)
+			other_link = true;
+		paths[kept++] = p;
+	}
+	if (other_link && kept > 1)
+		atomic64_inc(&tqp->owner->data_wr_stripe_links);
+	return kept;
 }
 
 static struct tbv_path *tbv_path_get_for_response(struct tbv_path *path)
@@ -2720,6 +3005,7 @@ static int tbv_create_qp(struct ib_qp *qp, struct ib_qp_init_attr *init_attr,
 	atomic_set(&tqp->apple_tx_inflight_frames, 0);
 	init_completion(&tqp->refs_zero);
 	INIT_LIST_HEAD(&tqp->pending_sends);
+	INIT_LIST_HEAD(&tqp->deliver_sends);
 	INIT_LIST_HEAD(&tqp->pending_reads);
 	INIT_LIST_HEAD(&tqp->pending_read_resps);
 	INIT_LIST_HEAD(&tqp->apple_sq);
@@ -2793,17 +3079,7 @@ static int tbv_destroy_qp(struct ib_qp *qp, struct ib_udata *udata)
 	spin_unlock_irqrestore(&tqp->lock, flags);
 
 	tbv_qp_flush_apple_sq(tqp);
-	tbv_qp_flush_sends(tqp, &flush);
-	while (!list_empty(&flush)) {
-		struct tbv_send_ctx *send =
-			list_first_entry(&flush, struct tbv_send_ctx, node);
-		int status = send->completion_status;
-
-		list_del_init(&send->node);
-		tbv_cancel_send_ctx_packets(send);
-		tbv_send_complete(send, status);
-		tbv_send_ctx_put(send);
-	}
+	tbv_qp_flush_sends(tqp);
 
 	tbv_qp_flush_reads(tqp, &flush);
 	while (!list_empty(&flush)) {
@@ -3321,6 +3597,50 @@ static bool tbv_send_complete(struct tbv_send_ctx *send, int status)
 	return true;
 }
 
+/*
+ * Deliver the completions queued on tqp->deliver_sends in queue order
+ * (2026-12-18). Drains move sends there under tqp->lock, so the list is in
+ * send-queue order. The CQE used to be pushed outside the lock by whichever
+ * CPU drained the send: with ACKs handled on two lanes at once, send k+1's
+ * CQE could land before send k's (Gufo "TP exchange send completion is out
+ * of order", 12-16 and 12-17, one slot ahead). Now one caller at a time
+ * pushes; a caller that finds another one delivering leaves its sends to
+ * it (that one loops until the list is empty). Callers keep tqp alive for
+ * the call (lookup reference, a send reference, or the timeout work that
+ * destroy cancels synchronously); every queued send holds its own.
+ */
+static void tbv_qp_deliver_sends(struct tbv_qp *tqp)
+{
+	LIST_HEAD(batch);
+	unsigned long flags;
+
+	spin_lock_irqsave(&tqp->lock, flags);
+	if (tqp->delivering_sends || list_empty(&tqp->deliver_sends)) {
+		spin_unlock_irqrestore(&tqp->lock, flags);
+		return;
+	}
+	tqp->delivering_sends = true;
+	while (!list_empty(&tqp->deliver_sends)) {
+		list_splice_init(&tqp->deliver_sends, &batch);
+		spin_unlock_irqrestore(&tqp->lock, flags);
+
+		while (!list_empty(&batch)) {
+			struct tbv_send_ctx *send =
+				list_first_entry(&batch, struct tbv_send_ctx,
+						 node);
+
+			list_del_init(&send->node);
+			if (send->cancel_on_deliver)
+				tbv_cancel_send_ctx_packets(send);
+			tbv_send_complete(send, send->completion_status);
+			tbv_send_ctx_put(send);
+		}
+		spin_lock_irqsave(&tqp->lock, flags);
+	}
+	tqp->delivering_sends = false;
+	spin_unlock_irqrestore(&tqp->lock, flags);
+}
+
 static bool tbv_send_is_completed(struct tbv_send_ctx *send)
 {
 	unsigned long flags;
@@ -3531,22 +3851,9 @@ static void tbv_send_tx_done(void *ctx, int status)
 		return;
 	}
 
-	{
-		LIST_HEAD(complete);
-		struct tbv_send_ctx *pos;
-
-		if (tbv_qp_complete_send_ordered(tqp, send->psn, status,
-						 &complete, NULL)) {
-			while (!list_empty(&complete)) {
-				pos = list_first_entry(&complete,
-						       struct tbv_send_ctx,
-						       node);
-				list_del_init(&pos->node);
-				tbv_send_complete(pos, pos->completion_status);
-				tbv_send_ctx_put(pos);
-			}
-		}
-	}
+	if (tbv_qp_complete_send_ordered(tqp, send->psn, status,
+					 &tqp->deliver_sends, NULL, NULL))
+		tbv_qp_deliver_sends(tqp);
 	tbv_send_ctx_put(send);
 }
 
@@ -3595,7 +3902,7 @@ static void tbv_apple_complete_ordered_sends(struct tbv_qp *tqp,
 
 static bool tbv_qp_timeout_reap_tx(struct tbv_qp *tqp,
 				   struct list_head *retry_sends,
-				   struct list_head *completed_sends,
+				   struct tbv_drain_note *completed,
 				   struct list_head *timed_out_reads,
 				   unsigned long now,
 				   unsigned long timeout,
@@ -3670,7 +3977,8 @@ static bool tbv_qp_timeout_reap_tx(struct tbv_qp *tqp,
 			}
 			if (tx_failed)
 				*tx_failed = true;
-			tbv_qp_drain_ready_sends_locked(tqp, completed_sends);
+			tbv_qp_drain_ready_sends_locked(tqp, &tqp->deliver_sends,
+							completed);
 			continue;
 		}
 
@@ -3708,7 +4016,8 @@ static bool tbv_qp_timeout_reap_tx(struct tbv_qp *tqp,
 		}
 		if (tx_failed)
 			*tx_failed = true;
-		tbv_qp_drain_ready_sends_locked(tqp, completed_sends);
+		tbv_qp_drain_ready_sends_locked(tqp, &tqp->deliver_sends,
+						completed);
 	}
 	list_for_each_entry_safe(read, read_tmp, &tqp->pending_reads, node) {
 		if (read->ready) {
@@ -3865,7 +4174,7 @@ static void tbv_qp_timeout_work(struct work_struct *work)
 		container_of(to_delayed_work(work), struct tbv_qp,
 			     timeout_work);
 	LIST_HEAD(retry_sends);
-	LIST_HEAD(completed_sends);
+	struct tbv_drain_note completed = { .cancel = true };
 	LIST_HEAD(timed_out_reads);
 	LIST_HEAD(retry_read_resps);
 	LIST_HEAD(drop_read_resps);
@@ -3889,7 +4198,7 @@ static void tbv_qp_timeout_work(struct work_struct *work)
 		return;
 
 	need_resched |= tbv_qp_timeout_reap_tx(tqp, &retry_sends,
-					       &completed_sends,
+					       &completed,
 					       &timed_out_reads, now,
 					       timeout, &tx_timed_out);
 	tx_timed_out |= !list_empty(&timed_out_reads);
@@ -3955,7 +4264,8 @@ static void tbv_qp_timeout_work(struct work_struct *work)
 				send->rnr_waiting = false;
 			}
 			tbv_qp_drain_ready_sends_locked(tqp,
-							&completed_sends);
+							&tqp->deliver_sends,
+							&completed);
 			fatal = true;
 		} else {
 			send->retrying = false;
@@ -3970,21 +4280,12 @@ static void tbv_qp_timeout_work(struct work_struct *work)
 		need_resched = false;
 	}
 
-	while (!list_empty(&completed_sends)) {
-		struct tbv_send_ctx *send =
-			list_first_entry(&completed_sends,
-					 struct tbv_send_ctx, node);
-		int status = send->completion_status;
-
-		list_del_init(&send->node);
-		tbv_cancel_send_ctx_packets(send);
-		if (status == -ETIMEDOUT)
-			atomic64_inc(&tqp->owner->data_wr_timeout);
-		else if (status == -EAGAIN)
-			atomic64_inc(&tqp->owner->data_wr_rnr_retry_exhausted);
-		tbv_send_complete(send, status);
-		tbv_send_ctx_put(send);
-	}
+	if (completed.timed_out)
+		atomic64_add(completed.timed_out, &tqp->owner->data_wr_timeout);
+	if (completed.rnr_exhausted)
+		atomic64_add(completed.rnr_exhausted,
+			     &tqp->owner->data_wr_rnr_retry_exhausted);
+	tbv_qp_deliver_sends(tqp);
 
 	if (tx_timed_out)
 		tbv_qp_mark_error(tqp);
@@ -4103,6 +4404,21 @@ static int tbv_prepare_send_segments(struct tbv_qp *tqp,
 	int nsegs = 0;
 	int ret = 0;
 	int i;
+	/*
+	 * A dma-buf SEND/WRITE goes as raw sub-streams, which carry up to
+	 * TBV_NATIVE_DATA_MAX_RAW_MSG_SIZE (the path refuses it for a peer
+	 * without TBV_NATIVE_WIRE_CAP_RAW_SUB). Anything else: max_msg_size.
+	 */
+	const u32 limit = tbv_qp_max_msg_size(tqp);
+	const bool raw_op = !tbv_qp_uses_apple_transport(tqp) &&
+			    (wr->opcode == IB_WR_SEND ||
+			     wr->opcode == IB_WR_SEND_WITH_IMM ||
+			     wr->opcode == IB_WR_RDMA_WRITE ||
+			     wr->opcode == IB_WR_RDMA_WRITE_WITH_IMM);
+	const u32 hard_limit = raw_op ? max_t(u32, limit,
+					      TBV_NATIVE_DATA_MAX_RAW_MSG_SIZE) :
+				       limit;
+	bool all_dmabuf = true;
 
 	if (wr->send_flags & IB_SEND_INLINE)
 		return -EOPNOTSUPP;
@@ -4120,7 +4436,7 @@ static int tbv_prepare_send_segments(struct tbv_qp *tqp,
 		if (!sge->length)
 			continue;
 		if (check_add_overflow(total, sge->length, &total) ||
-		    total > tbv_qp_max_msg_size(tqp)) {
+		    total > hard_limit) {
 			ret = -EMSGSIZE;
 			goto err_release;
 		}
@@ -4146,10 +4462,16 @@ static int tbv_prepare_send_segments(struct tbv_qp *tqp,
 			goto err_release;
 		}
 
+		if (!mr->dmabuf)
+			all_dmabuf = false;
 		segs[nsegs].mr = mr;
 		segs[nsegs].addr = sge->addr;
 		segs[nsegs].length = sge->length;
 		nsegs++;
+	}
+	if (total > limit && !all_dmabuf) {
+		ret = -EMSGSIZE;
+		goto err_release;
 	}
 
 	*nsegs_out = nsegs;
@@ -4271,7 +4593,7 @@ static void tbv_apple_send_tx_done(void *ctx, int status)
 		LIST_HEAD(complete);
 
 		if (tbv_qp_complete_send_ordered(tqp, send->psn, status,
-						 &complete, NULL))
+						 &complete, NULL, NULL))
 			tbv_apple_complete_ordered_sends(tqp, &complete);
 	}
 
@@ -4469,7 +4791,8 @@ static void tbv_send_page_stream_done(void *ctx, int status)
 	tbv_send_page_stream_put(stream);
 }
 
-static int tbv_send_page_stream_next(void *ctx, struct page **page,
+static int tbv_send_page_stream_next(void *ctx, struct device *dma_dev,
+				     struct page **page,
 				     u32 *page_off, u32 *length,
 				     dma_addr_t *dma, bool *premapped,
 				     tbv_path_tx_done_fn *done,
@@ -4502,8 +4825,10 @@ static int tbv_send_page_stream_next(void *ctx, struct page **page,
 		remaining = min_t(u32, remaining, stream->max_chunk);
 		if (seg->mr->dmabuf) {
 			/* GPU: NHI-매핑 sgt 의 dma_addr 직접 사용(dma_map 불필요). */
-			ret = tbv_umem_dma_from_addr(seg->mr, seg->addr + seg_off,
-						     remaining, dma, length);
+			ret = tbv_umem_dma_from_addr(seg->mr, dma_dev,
+						     seg->addr + seg_off,
+						     remaining, dma, length,
+						     stream->dma_cur);
 			if (ret)
 				return ret;
 			*premapped = true;
@@ -4556,6 +4881,7 @@ static bool tbv_page_zcopy_safe(struct page *page)
 static bool tbv_send_segments_zcopy_safe(struct tbv_send_segment *segs,
 					 int nsegs, u32 total_len)
 {
+	struct tbv_dma_cursor cur = {};
 	u32 offset = 0;
 
 	while (offset < total_len) {
@@ -4585,9 +4911,10 @@ static bool tbv_send_segments_zcopy_safe(struct tbv_send_segment *segs,
 				/* dma-buf: NHI-매핑 sgt 에서 직접 DMA, CPU page 접근 없음 → 안전. */
 				dma_addr_t dma;
 
-				ret = tbv_umem_dma_from_addr(seg->mr,
+				ret = tbv_umem_dma_from_addr(seg->mr, NULL,
 							     seg->addr + seg_off,
-							     remaining, &dma, &len);
+							     remaining, &dma, &len,
+							     &cur);
 				if (ret || !len)
 					return false;
 				offset += len;
@@ -4670,12 +4997,12 @@ static int tbv_native_send_ctx_post_frames(struct tbv_send_ctx *ctx,
 	struct tbv_qp *tqp = ctx->tqp;
 	struct tbv_native_data_header hdr = {};
 	struct tbv_path *path = NULL;
-	struct tbv_path *paths[TBV_NATIVE_MAX_LANES] = {};
-	struct list_head frame_lists[TBV_NATIVE_MAX_LANES];
-	struct list_head packet_lists[TBV_NATIVE_MAX_LANES];
-	u32 reservations[TBV_NATIVE_MAX_LANES] = {};
-	u32 frame_counts[TBV_NATIVE_MAX_LANES] = {};
-	u32 packet_counts[TBV_NATIVE_MAX_LANES] = {};
+	struct tbv_path *paths[TBV_NATIVE_MAX_DATA_PATHS] = {};
+	struct list_head frame_lists[TBV_NATIVE_MAX_DATA_PATHS];
+	struct list_head packet_lists[TBV_NATIVE_MAX_DATA_PATHS];
+	u32 reservations[TBV_NATIVE_MAX_DATA_PATHS] = {};
+	u32 frame_counts[TBV_NATIVE_MAX_DATA_PATHS] = {};
+	u32 packet_counts[TBV_NATIVE_MAX_DATA_PATHS] = {};
 	u32 nfrags = ctx->total_len ?
 		     DIV_ROUND_UP(ctx->total_len,
 				  TBV_NATIVE_DATA_MAX_PAYLOAD) : 1;
@@ -4734,9 +5061,21 @@ static int tbv_native_send_ctx_post_frames(struct tbv_send_ctx *ctx,
 		    !tbv_should_zcopy_payload(ctx->total_len))
 			fragment_striping = true;
 
-		/* dma-buf 는 CPU copy 불가 → zcopy 필수(zcopy_min_bytes 무관), WRITE 만. */
-		zcopy_requested = !fragment_striping && tbv_send_ctx_is_write(ctx) &&
-				  (tbv_should_zcopy_payload(ctx->total_len) ||
+		/*
+		 * dma-buf SEND/SEND_IMM (2026-12-16): the CPU must not read the
+		 * dma-buf, so the payload goes as a raw page stream on the QP's
+		 * own path, like a dma-buf WRITE. No lane striping for it; the
+		 * receiver takes these 4096 B fragments in order. A zero-length
+		 * SEND has no segments (dmabuf_segs=false) and keeps the
+		 * header-only path.
+		 */
+		if (dmabuf_segs && tbv_send_ctx_is_send(ctx))
+			fragment_striping = false;
+
+		/* dma-buf 는 CPU copy 불가 → zcopy 필수(zcopy_min_bytes 무관). */
+		zcopy_requested = !fragment_striping &&
+				  ((tbv_send_ctx_is_write(ctx) &&
+				    tbv_should_zcopy_payload(ctx->total_len)) ||
 				   dmabuf_segs);
 		if (zcopy_requested) {
 			/* dma-buf: retransmit-안전 raw 제약 무시(copy 대안이 없음). */
@@ -4755,23 +5094,87 @@ static int tbv_native_send_ctx_post_frames(struct tbv_send_ctx *ctx,
 
 	if (zcopy_requested && raw_zcopy_allowed && zcopy_safe) {
 		struct tbv_send_page_stream *stream;
+		u32 npaths = 0;
 
 		if (reason == TBV_SEND_POST_INITIAL)
 			atomic64_inc(&tqp->owner->data_wr_zcopy);
 		tbv_send_ctx_build_native_header(ctx, 0, ctx->total_len,
 						 true, &hdr);
 
-		mutex_lock(&tqp->owner->lock);
-		path = tbv_select_native_data_path_for_qp_locked(tqp);
-		mutex_unlock(&tqp->owner->lock);
-		if (!path) {
+		/*
+		 * Large dma-buf SEND: all of the peer's lanes (raw_stripe_min_bytes).
+		 * Needs the sends' cancel to cover every lane
+		 * (native_fragment_striping, tbv_cancel_send_ctx_packets) and
+		 * 4 KiB-aligned fragments, which the receiver places by index.
+		 */
+		{
+			const u32 stripe_min = READ_ONCE(raw_stripe_min_bytes);
+			const struct tbv_send_segment *seg0 = &ctx->segs[0];
+			bool stripe = stripe_min && ctx->total_len >= stripe_min &&
+				      tbv_send_ctx_is_send(ctx) &&
+				      tqp->owner->native_fragment_striping &&
+				      ctx->nsegs == 1 && seg0->mr &&
+				      seg0->mr->dmabuf && seg0->mr->umem &&
+				      ((ib_umem_offset(seg0->mr->umem) +
+					seg0->addr - seg0->mr->start) &
+				       (TBV_NATIVE_DATA_FRAME_SIZE - 1)) == 0;
+
+			if (stripe) {
+				/* Both cables only with nothing earlier in flight. */
+				bool all_links = READ_ONCE(raw_stripe_links);
+
+				if (all_links &&
+				    READ_ONCE(raw_stripe_links_gate) &&
+				    !tbv_qp_send_nothing_earlier_unacked(tqp,
+									 ctx)) {
+					all_links = false;
+					if (reason == TBV_SEND_POST_INITIAL) {
+						atomic64_inc(&tqp->owner->data_wr_stripe_gated);
+						atomic64_add(ctx->total_len,
+							     &tqp->owner->data_wr_stripe_gated_bytes);
+					}
+				}
+
+				mutex_lock(&tqp->owner->lock);
+				npaths = tbv_collect_native_data_paths_for_qp_locked(
+					tqp, paths, ARRAY_SIZE(paths), all_links);
+				mutex_unlock(&tqp->owner->lock);
+				npaths = tbv_keep_paths_mapped_for_mr(
+					tqp, paths, npaths, seg0->mr);
+				if (npaths < 2) {
+					tbv_release_path_refs(paths, npaths);
+					npaths = 0;
+				} else if (reason == TBV_SEND_POST_INITIAL) {
+					atomic64_inc(&tqp->owner->data_wr_stripe_lanes);
+					atomic64_add(ctx->total_len,
+						     &tqp->owner->data_wr_stripe_lanes_bytes);
+				}
+			}
+			if (!npaths && READ_ONCE(path_select_nolock) &&
+			    tqp->rail->peer->backend == TBV_BACKEND_NATIVE &&
+			    tbv_rail_get_data_ready_nolock(tqp->rail)) {
+				paths[0] = &tqp->rail->path;
+				npaths = 1;
+				atomic64_inc(&tqp->owner->path_select_nolock_used);
+			}
+			if (!npaths) {
+				tbv_state_lock_counted(tqp->owner,
+						       &tqp->owner->lock_post_contended,
+						       &tqp->owner->lock_post_wait_ns);
+				paths[0] =
+					tbv_select_native_data_path_for_qp_locked(tqp);
+				npaths = paths[0] ? 1 : 0;
+				mutex_unlock(&tqp->owner->lock);
+			}
+		}
+		if (!npaths) {
 			atomic64_inc(&tqp->owner->data_wr_no_path);
 			return -ENOTCONN;
 		}
 
 		stream = kzalloc(sizeof(*stream), GFP_KERNEL);
 		if (!stream) {
-			tbv_release_path_refs(&path, 1);
+			tbv_release_path_refs(paths, npaths);
 			return -ENOMEM;
 		}
 		refcount_set(&stream->refs, 1);
@@ -4785,11 +5188,12 @@ static int tbv_native_send_ctx_post_frames(struct tbv_send_ctx *ctx,
 		tbv_send_ctx_get(ctx);
 		atomic_inc(&ctx->tx_pending);
 		atomic64_inc(&tqp->owner->data_wr_path_send);
-		ret = tbv_path_send_page_stream(path, &hdr, ctx->total_len, 0,
-						tbv_send_tx_done, ctx,
-						tbv_send_page_stream_next,
-						stream);
-		tbv_release_path_refs(&path, 1);
+		ret = tbv_path_send_page_stream_multi(paths, npaths, &hdr,
+						      ctx->total_len, 0,
+						      tbv_send_tx_done, ctx,
+						      tbv_send_page_stream_next,
+						      stream);
+		tbv_release_path_refs(paths, npaths);
 		tbv_send_page_stream_put(stream);
 		if (ret) {
 			tbv_send_ctx_put(ctx);
@@ -4815,7 +5219,7 @@ static int tbv_native_send_ctx_post_frames(struct tbv_send_ctx *ctx,
 		u32 i;
 
 		path_count = tbv_collect_native_data_paths_for_qp_locked(
-			tqp, paths, ARRAY_SIZE(paths));
+			tqp, paths, TBV_NATIVE_MAX_LANES, false);
 		if (!path_count) {
 			ret = -ENOTCONN;
 			goto out_unlock_paths;
@@ -5492,7 +5896,13 @@ static int tbv_post_send_one(struct tbv_qp *tqp, const struct ib_send_wr *wr)
 
 	tbv_qp_queue_send(tqp, ctx);
 	tbv_send_ctx_get(ctx);
-	ret = tbv_native_send_ctx_post_frames(ctx, TBV_SEND_POST_INITIAL);
+	{
+		const u64 tf = ktime_get_ns();
+
+		ret = tbv_native_send_ctx_post_frames(ctx, TBV_SEND_POST_INITIAL);
+		atomic64_add(ktime_get_ns() - tf,
+			     &tqp->owner->data_wr_post_frames_ns);
+	}
 	if (ret) {
 		if (tbv_qp_unqueue_send(tqp, ctx)) {
 			if (credit_consumed)
@@ -5528,18 +5938,20 @@ static int tbv_post_send(struct ib_qp *qp, const struct ib_send_wr *wr,
 {
 	struct tbv_qp *tqp = container_of(qp, struct tbv_qp, base);
 	const struct ib_send_wr *cur;
-	int ret;
+	const u64 t0 = ktime_get_ns();
+	int ret = 0;
 
 	for (cur = wr; cur; cur = cur->next) {
 		ret = tbv_post_send_one(tqp, cur);
 		if (ret) {
 			if (bad_wr)
 				*bad_wr = cur;
-			return ret;
+			break;
 		}
 	}
-
-	return 0;
+	atomic64_inc(&tqp->owner->data_wr_post_calls);
+	atomic64_add(ktime_get_ns() - t0, &tqp->owner->data_wr_post_ns);
+	return ret;
 }
 
 static int tbv_validate_recv_sge(struct tbv_qp *tqp, const struct ib_sge *sge)
@@ -6138,12 +6550,19 @@ static int tbv_send_control_frame_on_qp(struct tbv_qp *tqp,
 					const void *frame, u32 len)
 {
 	struct tbv_state *state = tqp->owner;
-	struct tbv_path *path;
+	struct tbv_path *path = NULL;
 	int ret;
 
-	mutex_lock(&state->lock);
-	path = tbv_select_native_control_path_for_qp_locked(tqp, rx_path);
-	mutex_unlock(&state->lock);
+	if (rx_path && READ_ONCE(path_select_nolock) &&
+	    tbv_rail_get_data_ready_nolock(rx_path->rail)) {
+		path = rx_path;
+		atomic64_inc(&state->path_select_nolock_used);
+	} else {
+		tbv_state_lock_counted(state, &state->lock_ctrl_contended,
+				       &state->lock_ctrl_wait_ns);
+		path = tbv_select_native_control_path_for_qp_locked(tqp, rx_path);
+		mutex_unlock(&state->lock);
+	}
 	if (!path)
 		return -ENOTCONN;
 
@@ -6191,7 +6610,7 @@ static int tbv_send_control_frame_on_all_native_paths(struct tbv_qp *tqp,
 	state = tqp->owner;
 	mutex_lock(&state->lock);
 	path_count = tbv_collect_native_data_paths_for_qp_locked(
-		tqp, paths, ARRAY_SIZE(paths));
+		tqp, paths, ARRAY_SIZE(paths), false);
 	mutex_unlock(&state->lock);
 
 	if (!path_count)
@@ -6859,6 +7278,50 @@ static void tbv_qp_flush_apple_sq(struct tbv_qp *tqp)
  * __sg_page_iter_next().  This steps whole entries, from the MR's last
  * position when the offset lies at or after it.
  */
+/* Records every TBV_SG_INDEX_STRIDE-th entry of a user MR's sg list. */
+static void tbv_mr_build_sg_index(struct tbv_mr *mr)
+{
+	struct sg_table *sgt = &mr->umem->sgt_append.sgt;
+	struct scatterlist *sg;
+	unsigned int i;
+	size_t base = 0;
+	u32 n = 0;
+
+	if (sgt->orig_nents <= TBV_SG_INDEX_STRIDE)
+		return;
+	mr->sg_index = kvmalloc_array(DIV_ROUND_UP(sgt->orig_nents,
+						   TBV_SG_INDEX_STRIDE),
+				      sizeof(*mr->sg_index), GFP_KERNEL);
+	if (!mr->sg_index)
+		return;
+	for_each_sgtable_sg(sgt, sg, i) {
+		if (i % TBV_SG_INDEX_STRIDE == 0) {
+			mr->sg_index[n].base = base;
+			mr->sg_index[n].sg = sg;
+			n++;
+		}
+		base += sg->length;
+	}
+	mr->sg_index_len = n;
+}
+
+/* The last mark at or before `offset` (mark 0 is the head, base 0). */
+static const struct tbv_sg_mark *tbv_mr_sg_mark(const struct tbv_mr *mr,
+						size_t offset)
+{
+	u32 lo = 0, hi = mr->sg_index_len;
+
+	while (hi - lo > 1) {
+		u32 mid = lo + (hi - lo) / 2;
+
+		if (mr->sg_index[mid].base <= offset)
+			lo = mid;
+		else
+			hi = mid;
+	}
+	return &mr->sg_index[lo];
+}
+
 static int tbv_umem_sg_copy(struct tbv_mr *mr, size_t offset, void *buf,
 			    size_t len, bool to_mr)
 {
@@ -6875,6 +7338,15 @@ static int tbv_umem_sg_copy(struct tbv_mr *mr, size_t offset, void *buf,
 	if (!sg || offset < base) {
 		sg = sgt->sgl;
 		base = 0;
+	}
+	/* A mark between the start point and the offset is closer. */
+	if (mr->sg_index) {
+		const struct tbv_sg_mark *mark = tbv_mr_sg_mark(mr, offset);
+
+		if (mark->base > base) {
+			sg = mark->sg;
+			base = mark->base;
+		}
 	}
 	while (sg && offset >= base + sg->length) {
 		base += sg->length;
@@ -6942,10 +7414,12 @@ static int tbv_umem_copy_to(struct tbv_mr *mr, u64 addr, const void *src,
 		 * (UMA 에선 DRAM->DRAM memcpy. vmap 미확보면 미지원.) */
 		if (!mr->dmabuf_vmapped)
 			return -EOPNOTSUPP;
-		/* dmabuf_map 은 dma-buf 전체를 0 부터 매핑한 것이고 ib_umem_offset() 은
-		 * 첫 페이지 내 오프셋만 돌려주므로, 등록 오프셋을 여기서 더해야 한다.
-		 * (없으면 nonzero offset MR 에 대한 RDMA_WRITE 가 송신측엔 SUCCESS 인데
-		 *  데이터는 dma-buf 선두에 기록되는 조용한 유실이 발생 — 2026-10-20 실측.) */
+		/* dmabuf_map 은 dma-buf 전체를 0 부터 매핑한 것이므로 dma-buf 안 위치는
+		 * 등록 오프셋 + MR 안 오프셋이다. ib_umem_offset() 은 등록 오프셋의 페이지 안
+		 * 부분(address & ~PAGE_MASK)이라 여기에 더하면 4K 비정렬 오프셋에서 두 번
+		 * 더해진다(2026-12-16 수정). 등록 오프셋을 빼먹으면 nonzero offset MR 에 대한
+		 * RDMA_WRITE 가 dma-buf 선두에 기록되는 조용한 유실 — 2026-10-20 실측. */
+		offset = addr - mr->start;
 		if (check_add_overflow(offset, (size_t)mr->dmabuf_offset, &offset))
 			return -EINVAL;
 		iosys_map_memcpy_to(&mr->dmabuf_map, offset, src, len);
@@ -7082,19 +7556,64 @@ static int tbv_umem_page_from_addr(struct tbv_mr *mr, u64 addr, u32 max_len,
  * `addr`, so the NHI frame can post it directly (no dma_map_page, no CPU touch
  * of GPU device pages).
  */
-static int tbv_umem_dma_from_addr(struct tbv_mr *mr, u64 addr, u32 max_len,
-				  dma_addr_t *dma_out, u32 *len_out)
+/* The NHI a dma-buf umem is attached to and mapped for. */
+static struct device *tbv_umem_dmabuf_dev(struct ib_umem *umem)
 {
+	struct ib_umem_dmabuf *udb = to_ib_umem_dmabuf(umem);
+
+	return udb->attach ? udb->attach->dev : NULL;
+}
+
+/*
+ * The mapping of a dma-buf MR for `dev` (NULL: the registering device) and
+ * its slot (0 = mr->umem, 1.. = alt_umems), or NULL if it has none.
+ */
+static struct ib_umem *tbv_mr_dmabuf_umem_for(struct tbv_mr *mr,
+					      struct device *dev, u32 *slot)
+{
+	u32 i;
+
+	*slot = 0;
+	if (!dev || tbv_umem_dmabuf_dev(mr->umem) == dev)
+		return mr->umem;
+	for (i = 0; i < mr->nr_alt_umems; i++) {
+		if (tbv_umem_dmabuf_dev(mr->alt_umems[i]) == dev) {
+			*slot = i + 1;
+			return mr->alt_umems[i];
+		}
+	}
+	return NULL;
+}
+
+/*
+ * `curs` holds one cursor per mapping of the MR (1 + TBV_MR_MAX_ALT_MAPS
+ * entries), or a single one when `dev` is NULL. `dev` is the NHI the address
+ * is posted to (NULL: the registering device).
+ */
+static int tbv_umem_dma_from_addr(struct tbv_mr *mr, struct device *dev,
+				  u64 addr, u32 max_len,
+				  dma_addr_t *dma_out, u32 *len_out,
+				  struct tbv_dma_cursor *curs)
+{
+	struct tbv_dma_cursor *cur = NULL;
 	struct ib_umem_dmabuf *udb;
+	struct ib_umem *umem;
 	struct sg_table *sgt;
 	struct scatterlist *sg;
 	size_t offset;
+	size_t base = 0;
 	u64 end, mr_end;
-	unsigned int i;
+	unsigned int i = 0;
+	u32 slot;
 
 	if (!mr->dmabuf || !mr->umem || !max_len)
 		return -EINVAL;
-	udb = to_ib_umem_dmabuf(mr->umem);
+	umem = tbv_mr_dmabuf_umem_for(mr, dev, &slot);
+	if (!umem)
+		return -ENODEV;	/* not mapped for that NHI */
+	if (curs)
+		cur = &curs[slot];
+	udb = to_ib_umem_dmabuf(umem);
 	sgt = udb->sgt;			/* set by ib_umem_dmabuf map (pinned) */
 	if (!sgt)
 		return -EINVAL;
@@ -7105,16 +7624,30 @@ static int tbv_umem_dma_from_addr(struct tbv_mr *mr, u64 addr, u32 max_len,
 	if (addr < mr->start || end > mr_end)
 		return -EFAULT;
 
-	offset = ib_umem_offset(mr->umem) + addr - mr->start;
-	for_each_sgtable_dma_sg(sgt, sg, i) {
+	offset = ib_umem_offset(umem) + addr - mr->start;
+	sg = sgt->sgl;
+	if (cur && cur->mr == mr && cur->umem == umem && cur->sg &&
+	    offset >= cur->base) {
+		sg = cur->sg;
+		i = cur->idx;
+		base = cur->base;
+	}
+	for (; sg && i < sgt->nents; i++, sg = sg_next(sg)) {
 		unsigned int dlen = sg_dma_len(sg);
 
-		if (offset >= dlen) {
-			offset -= dlen;
+		if (offset >= base + dlen) {
+			base += dlen;
 			continue;
 		}
-		*dma_out = sg_dma_address(sg) + offset;
-		*len_out = min_t(u32, (u32)(dlen - offset), max_len);
+		*dma_out = sg_dma_address(sg) + (offset - base);
+		*len_out = min_t(u32, (u32)(base + dlen - offset), max_len);
+		if (cur) {
+			cur->mr = mr;
+			cur->umem = umem;
+			cur->sg = sg;
+			cur->idx = i;
+			cur->base = base;
+		}
 		return 0;
 	}
 	return -EFAULT;
@@ -7302,6 +7835,17 @@ static void tbv_qp_flush_reorder(struct tbv_qp *tqp)
 		atomic64_add(discarded, &tqp->owner->data_rx_pending_discarded);
 }
 
+/* Frees a striped SEND's placement state (before the message is cleared). */
+static void tbv_rx_msg_release_placed(struct tbv_rx_message *msg)
+{
+	bitmap_free(msg->placed);
+	msg->placed = NULL;
+	if (msg->placed_mr) {
+		tbv_mr_put(msg->placed_mr);
+		msg->placed_mr = NULL;
+	}
+}
+
 static void tbv_qp_flush_active_rx(struct tbv_qp *tqp)
 {
 	u32 discarded = 0;
@@ -7313,6 +7857,7 @@ static void tbv_qp_flush_active_rx(struct tbv_qp *tqp)
 				    tqp->rx_msg.received, tqp->rx_msg.total_len,
 				    tqp->rx_msg.frags_received,
 				    tqp->rx_msg.frag_count);
+		tbv_rx_msg_release_placed(&tqp->rx_msg);
 		memset(&tqp->rx_msg, 0, sizeof(tqp->rx_msg));
 		discarded++;
 	}
@@ -7473,11 +8018,24 @@ static void tbv_rx_send_error_ack(struct tbv_state *state, struct tbv_qp *tqp,
 	else
 		atomic64_inc(&state->data_rx_send_bad_fragment);
 
-	pr_warn_ratelimited("native SEND %s qpn=0x%x src_qp=0x%x psn=%u opcode=%u total=%u offset=%llu len=%u flags=0x%x expected_psn=%u\n",
+	/*
+	 * 2026-12-18: the old line printed imm_data as "total" and remote_addr
+	 * as "offset". Now the fragment's own offset and length, the lane it
+	 * came on and that lane's raw-stream state.
+	 */
+	pr_warn_ratelimited("native SEND %s qpn=0x%x src_qp=0x%x psn=%u opcode=%u total=%u frag_offset=%llu len=%u flags=0x%x expected_psn=%u path=%s rail=%u raw: pending=%u base=%llu done=%u remaining=%u psn=%u\n",
 			    reason, tqp->base.qp_num, hdr->src_qp,
 			    psn & TBV_PSN_MASK, hdr->opcode, hdr->imm_data,
-			    hdr->remote_addr, hdr->length, hdr->flags,
-			    tqp->rx_expected_psn);
+			    (unsigned long long)hdr->frag_offset, hdr->length,
+			    hdr->flags, tqp->rx_expected_psn,
+			    rx_path && rx_path->tx_ring ?
+				    dev_name(tb_ring_dma_device(rx_path->tx_ring)) : "-",
+			    rx_path && rx_path->rail ? rx_path->rail->rail_id : 0,
+			    rx_path ? rx_path->rx_raw_pending : 0,
+			    rx_path ? (unsigned long long)rx_path->rx_raw_frag_base : 0ULL,
+			    rx_path ? rx_path->rx_raw_done : 0,
+			    rx_path ? rx_path->rx_raw_remaining : 0,
+			    rx_path ? rx_path->rx_raw_psn : 0);
 	tbv_send_ack_on_path(tqp, rx_path, hdr->src_qp, hdr->dest_qp, psn,
 			     TBV_NATIVE_SEND_ACK_ERROR);
 }
@@ -7519,6 +8077,7 @@ static void tbv_rx_finish_send(struct tbv_state *state, struct tbv_qp *tqp,
 					 msg->delivered, msg->last_offset,
 					 msg->last_len);
 
+	tbv_rx_msg_release_placed(msg);
 	memset(msg, 0, sizeof(*msg));
 	tqp->rx_expected_psn = tbv_psn_next(psn);
 	tbv_qp_ack_history_store_locked(tqp, psn, ack_status);
@@ -7610,17 +8169,7 @@ static void tbv_qp_flush_error(struct tbv_qp *tqp)
 	wake_up_all(&tqp->apple_tx_wait);
 	tbv_qp_flush_apple_sq(tqp);
 
-	tbv_qp_flush_sends(tqp, &flush);
-	while (!list_empty(&flush)) {
-		struct tbv_send_ctx *send =
-			list_first_entry(&flush, struct tbv_send_ctx, node);
-		int status = send->completion_status;
-
-		list_del_init(&send->node);
-		tbv_cancel_send_ctx_packets(send);
-		tbv_send_complete(send, status);
-		tbv_send_ctx_put(send);
-	}
+	tbv_qp_flush_sends(tqp);
 
 	tbv_qp_flush_reads(tqp, &flush);
 	while (!list_empty(&flush)) {
@@ -7910,6 +8459,71 @@ static void tbv_rx_drop_reorder_msg_locked(struct tbv_state *state,
 	tbv_rx_reorder_free_msg(msg);
 }
 
+/*
+ * raw_resync (2026-12-18): a lane's raw stream for (QP, psn) lost a frame, so
+ * the frames after the loss were placed one page early, at offsets that
+ * pass every check. Throw away every placement of that message (and its
+ * reorder-buffered fragments) so the sender's retransmission writes all of
+ * it again; the placed bitmap would otherwise keep the wrong pages as
+ * "already placed". Called with tqp->rx_lock held.
+ */
+static void tbv_rx_invalidate_placed_locked(struct tbv_state *state,
+					    struct tbv_qp *tqp, u32 psn)
+{
+	struct tbv_rx_message *msg = &tqp->rx_msg;
+	struct tbv_rx_reorder_msg *rmsg;
+
+	psn &= TBV_PSN_MASK;
+	if (msg->active && msg->placed && msg->psn == psn) {
+		bitmap_zero(msg->placed,
+			    DIV_ROUND_UP(msg->total_len,
+					 TBV_NATIVE_DATA_FRAME_SIZE));
+		msg->received = 0;
+		msg->delivered = 0;
+		msg->placed_gen++;
+		/* Its whole retransmission is needed: restart the receive clock. */
+		msg->started_jiffies = jiffies;
+		atomic64_inc(&state->data_rx_placed_invalidated);
+	}
+	rmsg = tbv_rx_reorder_find(tqp, psn);
+	if (rmsg)
+		tbv_rx_drop_reorder_msg_locked(state, tqp, rmsg);
+}
+
+/*
+ * A lane's raw stream for (dest_qp, psn) lost a frame (path.c). A striped
+ * SEND is invalidated and rewritten by the retransmission. An in-order raw
+ * SEND or raw WRITE cannot be: its byte count already includes the shifted
+ * pages and the retransmission's pages below it are skipped as duplicates,
+ * so it is failed (error completion and error ACK: fail-stop, as before
+ * raw_resync), never completed with wrong pages.
+ */
+void tbv_ibdev_rx_raw_broken(struct tbv_state *state, struct tbv_path *path,
+			     u32 dest_qp, u32 psn)
+{
+	struct tbv_qp *tqp = tbv_qp_get_by_num(state, dest_qp);
+	struct tbv_rx_message *msg;
+
+	if (!tqp)
+		return;
+	psn &= TBV_PSN_MASK;
+	mutex_lock(&tqp->rx_lock);
+	msg = &tqp->rx_msg;
+	if (msg->active && !msg->placed && msg->psn == psn) {
+		atomic64_inc(&state->data_rx_raw_broken_failed);
+		tbv_rx_fail_active_send(state, tqp, path, IB_WC_LOC_PROT_ERR);
+	} else {
+		tbv_rx_invalidate_placed_locked(state, tqp, psn);
+	}
+	if (tqp->rx_write.active && tqp->rx_write.psn == psn) {
+		atomic64_inc(&state->data_rx_raw_broken_failed);
+		tbv_rx_fail_active_write_locked(state, tqp, path,
+						IB_WC_LOC_PROT_ERR);
+	}
+	mutex_unlock(&tqp->rx_lock);
+	tbv_qp_put(tqp);
+}
+
 static bool tbv_rx_rnr_matches_locked(const struct tbv_qp *tqp,
 				      u32 src_qp, u32 psn)
 {
@@ -8042,8 +8656,13 @@ static void tbv_rx_buffer_fragment_locked(struct tbv_state *state,
 				      "reorder window", true);
 		return;
 	}
-	if (!tbv_rx_fragment_shape(total_len, offset, hdr->length, last,
-				   &frag_idx, &frag_count)) {
+	/* Raw-stream (dma-buf SEND) fragments are cut at 4096 B. */
+	if (!((hdr->flags & TBV_NATIVE_DATA_F_INT_RAW) ?
+	      tbv_rx_fragment_shape_max(total_len, TBV_NATIVE_DATA_FRAME_SIZE,
+					offset, hdr->length, last, &frag_idx,
+					&frag_count) :
+	      tbv_rx_fragment_shape(total_len, offset, hdr->length, last,
+				    &frag_idx, &frag_count))) {
 		tbv_rx_send_error_ack(state, tqp, rx_path, hdr, psn,
 				      "bad fragment shape", false);
 		return;
@@ -8233,6 +8852,157 @@ static void tbv_rx_buffer_write_fragment_locked(
 		tbv_rx_drain_reorder_locked(state, tqp, rx_path);
 }
 
+/*
+ * A fragment of a striped raw SEND (2026-12-16), called with rx_lock held;
+ * returns with it released. The fragments of one message come over several
+ * lanes in any order: each one is placed at its offset in the receive WQE,
+ * the copy runs outside rx_lock so two lanes' RX works copy at once, and the
+ * message completes when every byte's copy finished. A fragment of a later
+ * message (one lane ran ahead) waits in the reorder buffer.
+ */
+static void tbv_rx_send_placed_locked(struct tbv_state *state,
+				      struct tbv_qp *tqp,
+				      const struct tbv_native_data_header *hdr,
+				      const void *payload,
+				      struct tbv_path *rx_path, u32 psn,
+				      u32 total_len, u32 offset, bool last,
+				      bool with_imm, u32 imm_data)
+{
+	struct tbv_rx_message *msg = &tqp->rx_msg;
+	const u32 len = hdr->length;
+	const s32 delta = tbv_psn_delta(psn, tqp->rx_expected_psn);
+	struct tbv_mr *mr;
+	u64 dst;
+	u32 copy_len = 0;
+	u32 gen;
+	int ret = 0;
+
+	if (!len || offset % TBV_NATIVE_DATA_FRAME_SIZE ||
+	    (len != TBV_NATIVE_DATA_FRAME_SIZE && offset + len != total_len)) {
+		pr_warn_ratelimited("native striped fragment rejected qpn=0x%x psn=%u offset=%u len=%u total=%u last=%d\n",
+				    tqp->base.qp_num, psn & TBV_PSN_MASK, offset,
+				    len, total_len, last);
+		if (READ_ONCE(tbv_raw_resync)) {
+			/*
+			 * A shifted raw stream (lost frame): earlier frames of
+			 * it may sit one page off, so throw the message's
+			 * placements away; no error ACK, the sender
+			 * retransmits after its ACK timeout and rewrites it.
+			 */
+			tbv_rx_invalidate_placed_locked(state, tqp, psn);
+			mutex_unlock(&tqp->rx_lock);
+			atomic64_inc(&state->data_rx_striped_dropped);
+			return;
+		}
+		mutex_unlock(&tqp->rx_lock);
+		tbv_rx_send_error_ack(state, tqp, rx_path, hdr, psn,
+				      "bad striped fragment", false);
+		return;
+	}
+	if (delta < 0) {
+		tbv_rx_reack_duplicate_locked(state, tqp, rx_path, hdr->src_qp,
+					      hdr->dest_qp, psn);
+		mutex_unlock(&tqp->rx_lock);
+		return;
+	}
+	if (delta > 0 || (!msg->active && tbv_rx_reorder_find(tqp, psn))) {
+		tbv_rx_buffer_fragment_locked(state, tqp, rx_path, hdr, psn,
+					      total_len, offset, last, payload);
+		mutex_unlock(&tqp->rx_lock);
+		return;
+	}
+	if (msg->active && (msg->psn != psn || !msg->placed ||
+			    msg->src_qp != hdr->src_qp ||
+			    msg->total_len != total_len ||
+			    msg->with_imm != with_imm ||
+			    msg->imm_data != imm_data)) {
+		tbv_rx_fail_active_send(state, tqp, rx_path,
+					IB_WC_LOC_PROT_ERR);
+		mutex_unlock(&tqp->rx_lock);
+		tbv_rx_send_error_ack(state, tqp, rx_path, hdr, psn,
+				      "striped active mismatch", true);
+		return;
+	}
+	if (!msg->active) {
+		if (!tbv_qp_pop_recv(tqp, &msg->wqe)) {
+			atomic64_inc(&state->data_rx_rnr);
+			tbv_rx_mark_rnr_locked(tqp, hdr->src_qp, psn,
+					       hdr->remote_addr,
+					       hdr->frag_offset);
+			tbv_send_ack_on_path(tqp, rx_path, hdr->src_qp,
+					     hdr->dest_qp, psn,
+					     TBV_NATIVE_SEND_ACK_RNR);
+			mutex_unlock(&tqp->rx_lock);
+			return;
+		}
+		msg->active = true;
+		msg->started_jiffies = jiffies;
+		msg->src_qp = hdr->src_qp;
+		msg->psn = psn;
+		msg->total_len = total_len;
+		msg->with_imm = with_imm;
+		msg->imm_data = imm_data;
+		msg->status = total_len > msg->wqe.length ? IB_WC_LOC_LEN_ERR :
+							     IB_WC_SUCCESS;
+		msg->solicited = hdr->flags & TBV_NATIVE_DATA_F_SOLICITED;
+		msg->placed = bitmap_zalloc(DIV_ROUND_UP(total_len,
+							 TBV_NATIVE_DATA_FRAME_SIZE),
+					    GFP_KERNEL);
+		msg->placed_mr = tbv_mr_get(state, msg->wqe.lkey);
+		if (!msg->placed || !msg->placed_mr) {
+			/* Without its bitmap the message cannot be tracked. */
+			tbv_rx_fail_active_send(state, tqp, rx_path,
+						IB_WC_LOC_PROT_ERR);
+			mutex_unlock(&tqp->rx_lock);
+			return;
+		}
+		tbv_qp_schedule_timeout(tqp);
+	}
+	/* A retransmitted fragment already placed. */
+	if (test_and_set_bit(offset / TBV_NATIVE_DATA_FRAME_SIZE,
+			     msg->placed)) {
+		mutex_unlock(&tqp->rx_lock);
+		return;
+	}
+	tbv_rx_note_active_path(msg, rx_path, offset, len);
+	mr = msg->placed_mr;
+	dst = msg->wqe.addr + offset;
+	gen = msg->placed_gen;
+	if (msg->status == IB_WC_SUCCESS && offset < msg->wqe.length) {
+		copy_len = min_t(u32, len, msg->wqe.length - offset);
+		refcount_inc(&mr->refs);
+	}
+	mutex_unlock(&tqp->rx_lock);
+
+	if (copy_len) {
+		ret = tbv_umem_copy_to(mr, dst, payload, copy_len);
+		if (ret)
+			atomic64_inc(&state->data_rx_copy_error);
+		tbv_mr_put(mr);
+	}
+
+	mutex_lock(&tqp->rx_lock);
+	/*
+	 * Failed or flushed while this fragment was copied, or its placements
+	 * were thrown away (raw_resync): the retransmission counts it again.
+	 */
+	if (!msg->active || msg->psn != psn || !msg->placed ||
+	    msg->placed_gen != gen) {
+		mutex_unlock(&tqp->rx_lock);
+		return;
+	}
+	if (ret)
+		msg->status = IB_WC_LOC_PROT_ERR;
+	else
+		msg->delivered += copy_len;
+	msg->received += len;
+	if (msg->received == msg->total_len) {
+		tbv_rx_finish_send(state, tqp, rx_path);
+		tbv_rx_drain_reorder_locked(state, tqp, rx_path);
+	}
+	mutex_unlock(&tqp->rx_lock);
+}
+
 static void tbv_rx_handle_send_fragment(struct tbv_state *state,
 					struct tbv_qp *tqp,
 					const struct tbv_native_data_header *hdr,
@@ -8248,6 +9018,8 @@ static void tbv_rx_handle_send_fragment(struct tbv_state *state,
 	u32 copy_len;
 	bool last = hdr->flags & TBV_NATIVE_DATA_F_LAST;
 	bool with_imm = hdr->opcode == TBV_NATIVE_DATA_OP_SEND_IMM;
+	/* Fragment of a raw page stream (dma-buf SEND): in order, one path. */
+	bool raw = hdr->flags & TBV_NATIVE_DATA_F_INT_RAW;
 	u32 imm_data = with_imm ? hdr->rkey : 0;
 	const void *copy_payload = payload;
 
@@ -8255,10 +9027,14 @@ static void tbv_rx_handle_send_fragment(struct tbv_state *state,
 	    check_add_overflow((u64)hdr->frag_offset, (u64)hdr->length,
 			       &frag_end64) ||
 	    frag_end64 > total_len ||
-	    total_len > TBV_NATIVE_DATA_MAX_MSG_SIZE ||
+	    total_len > (raw ? TBV_NATIVE_DATA_MAX_RAW_MSG_SIZE :
+			       TBV_NATIVE_DATA_MAX_MSG_SIZE) ||
 	    (!last && !hdr->length) ||
 	    (hdr->flags & ~(TBV_NATIVE_DATA_F_LAST |
-			    TBV_NATIVE_DATA_F_SOLICITED)) ||
+			    TBV_NATIVE_DATA_F_SOLICITED |
+			    TBV_NATIVE_DATA_F_INT_RAW |
+			    TBV_NATIVE_DATA_F_RAW_STRIPED)) ||
+	    (!raw && (hdr->flags & TBV_NATIVE_DATA_F_RAW_STRIPED)) ||
 	    (!with_imm && hdr->rkey) ||
 	    last != (frag_end64 == total_len)) {
 		tbv_rx_send_error_ack(state, tqp, rx_path, hdr, psn,
@@ -8281,7 +9057,20 @@ static void tbv_rx_handle_send_fragment(struct tbv_state *state,
 		tbv_rx_clear_rnr_locked(tqp, hdr->src_qp, psn);
 	}
 
-	if (state->native_fragment_striping) {
+	/* Over several lanes: placed by index (returns unlocked). */
+	if (raw && (hdr->flags & TBV_NATIVE_DATA_F_RAW_STRIPED)) {
+		tbv_rx_send_placed_locked(state, tqp, hdr, payload, rx_path, psn,
+					  total_len, offset, last, with_imm,
+					  imm_data);
+		return;
+	}
+
+	/*
+	 * Striped messages are reassembled by fragment index (4048 B shape).
+	 * Raw-stream fragments are 4096 B and in order on one path, so they
+	 * use the in-order branch below even when striping is on.
+	 */
+	if (state->native_fragment_striping && !raw) {
 		u32 frag_idx;
 		u32 frag_count;
 		s32 delta;
@@ -8563,6 +9352,10 @@ static void tbv_rx_handle_rdma_write_fragment(struct tbv_state *state,
 	u32 offset = hdr->frag_offset;
 	u32 copy_offset = offset;
 	u32 total_len = with_imm ? 0 : hdr->imm_data;
+	/* Raw (dma-buf) writes may exceed MAX_MSG_SIZE (path layer flag). */
+	const u32 max_len = (hdr->flags & TBV_NATIVE_DATA_F_INT_RAW) ?
+			    TBV_NATIVE_DATA_MAX_RAW_MSG_SIZE :
+			    TBV_NATIVE_DATA_MAX_MSG_SIZE;
 	u64 frag_end;
 	u64 copy_addr;
 	u32 psn = hdr->psn & TBV_PSN_MASK;
@@ -8570,12 +9363,13 @@ static void tbv_rx_handle_rdma_write_fragment(struct tbv_state *state,
 	int ret;
 
 	if ((hdr->flags & ~(TBV_NATIVE_DATA_F_LAST |
-			    TBV_NATIVE_DATA_F_SOLICITED)) ||
+			    TBV_NATIVE_DATA_F_SOLICITED |
+			    TBV_NATIVE_DATA_F_INT_RAW)) ||
 	    check_add_overflow((u64)hdr->frag_offset, (u64)hdr->length,
 			       &frag_end) ||
-	    frag_end > TBV_NATIVE_DATA_MAX_MSG_SIZE ||
+	    frag_end > max_len ||
 	    (!with_imm && (!total_len ||
-			   total_len > TBV_NATIVE_DATA_MAX_MSG_SIZE ||
+			   total_len > max_len ||
 			   frag_end > total_len ||
 			   last != (frag_end == total_len))) ||
 	    (!last && !hdr->length) ||
@@ -9176,6 +9970,44 @@ complete_ack:
 	tbv_read_ctx_put(read);
 }
 
+#define TBV_BUSY_POLL_MAX_PATHS 8
+#define TBV_BUSY_POLL_BUDGET 64
+
+/*
+ * Handles completed RX frames of this state's native data paths in the
+ * caller's context (see busy_poll_cq). Skips when the state lock is busy or
+ * the caller cannot sleep. Returns the frames handled.
+ */
+static u32 tbv_state_rx_busy_poll(struct tbv_state *state)
+{
+	struct tbv_path *paths[TBV_BUSY_POLL_MAX_PATHS];
+	struct tbv_peer *peer;
+	struct tbv_rail *rail;
+	u32 count = 0;
+	u32 done = 0;
+	u32 i;
+
+	if (!state || !in_task() || irqs_disabled() ||
+	    !mutex_trylock(&state->lock))
+		return 0;
+	list_for_each_entry(peer, &state->peers, node) {
+		if (peer->backend != TBV_BACKEND_NATIVE)
+			continue;
+		list_for_each_entry(rail, &peer->rails, node) {
+			if (count == ARRAY_SIZE(paths))
+				break;
+			if (tbv_rail_get_data_ready_locked(rail))
+				paths[count++] = &rail->path;
+		}
+	}
+	mutex_unlock(&state->lock);
+
+	for (i = 0; i < count; i++)
+		done += tbv_path_rx_busy_poll(paths[i], TBV_BUSY_POLL_BUDGET);
+	tbv_release_path_refs(paths, count);
+	return done;
+}
+
 static int tbv_poll_cq(struct ib_cq *cq, int num_entries, struct ib_wc *wc)
 {
 	struct tbv_cq *tcq = container_of(cq, struct tbv_cq, base);
@@ -9185,6 +10017,10 @@ static int tbv_poll_cq(struct ib_cq *cq, int num_entries, struct ib_wc *wc)
 
 	if (num_entries <= 0 || !wc)
 		return 0;
+
+	/* Empty CQ: handle arrived RX frames here first (busy_poll_cq). */
+	if (READ_ONCE(busy_poll_cq) && !READ_ONCE(tcq->count))
+		tbv_state_rx_busy_poll(tcq->owner);
 
 	spin_lock_irqsave(&tcq->lock, flags);
 	while (polled < num_entries && tcq->count) {
@@ -9385,30 +10221,31 @@ void tbv_ibdev_rx_native_frame(struct tbv_state *state,
 	}
 
 	if (hdr->opcode == TBV_NATIVE_DATA_OP_SEND_ACK) {
-		LIST_HEAD(acked);
+		struct tbv_drain_note acked = {};
 		struct tbv_send_ctx *matched_send = NULL;
 		int status;
 		bool saw_ack = false;
-		bool completed_ack = false;
-		bool completed_error = false;
 
 		atomic64_inc(&state->data_rx_ack);
 		switch (hdr->imm_data) {
 		case TBV_NATIVE_SEND_ACK_OK:
 			status = 0;
 			saw_ack = tbv_qp_complete_send_ordered(
-				tqp, hdr->psn, status, &acked, &matched_send);
+				tqp, hdr->psn, status, &tqp->deliver_sends,
+				&matched_send, &acked);
 			break;
 		case TBV_NATIVE_SEND_ACK_RNR:
 			status = -EAGAIN;
 			atomic64_inc(&state->data_rx_ack_rnr);
 			saw_ack = tbv_qp_note_rnr_ack(tqp, hdr->psn,
-						      &acked, &matched_send);
+						      &tqp->deliver_sends,
+						      &matched_send, &acked);
 			break;
 		case TBV_NATIVE_SEND_ACK_ERROR:
 			status = -EIO;
 			saw_ack = tbv_qp_complete_send_ordered(
-				tqp, hdr->psn, status, &acked, &matched_send);
+				tqp, hdr->psn, status, &tqp->deliver_sends,
+				&matched_send, &acked);
 			break;
 		default:
 			tbv_rx_bad_header_note(state, rx_path,
@@ -9429,21 +10266,11 @@ void tbv_ibdev_rx_native_frame(struct tbv_state *state,
 			else
 				atomic64_inc(&state->data_rx_ack_miss);
 		}
-		while (!list_empty(&acked)) {
-			struct tbv_send_ctx *send =
-				list_first_entry(&acked, struct tbv_send_ctx,
-						 node);
-
-			list_del_init(&send->node);
-			completed_ack = true;
-			if (send->completion_status)
-				completed_error = true;
-			if (send->completion_status == -EAGAIN)
-				atomic64_inc(&state->data_wr_rnr_retry_exhausted);
-			tbv_send_complete(send, send->completion_status);
-			tbv_send_ctx_put(send);
-		}
-		if (completed_error && completed_ack)
+		if (acked.rnr_exhausted)
+			atomic64_add(acked.rnr_exhausted,
+				     &state->data_wr_rnr_retry_exhausted);
+		tbv_qp_deliver_sends(tqp);
+		if (acked.errors)
 			tbv_qp_mark_error(tqp);
 		tbv_qp_put(tqp);
 		return;
@@ -9516,6 +10343,12 @@ void tbv_ibdev_rx_frame(struct tbv_state *state, struct tbv_path *rx_path,
 		tbv_rx_bad_header_note(state, rx_path,
 				       &state->data_rx_bad_header_len,
 				       "frame_len", &hdr, len, 0);
+		return;
+	}
+	/* F_INT_RAW is set only by the path layer on raw-stream fragments. */
+	if (hdr.flags & TBV_NATIVE_DATA_F_INT_RAW) {
+		tbv_rx_bad_header_note(state, rx_path, NULL, "int_raw_flag",
+				       &hdr, len, 0);
 		return;
 	}
 
@@ -9614,9 +10447,11 @@ static struct ib_mr *tbv_reg_user_mr(struct ib_pd *pd, u64 start, u64 length,
 	mr->length = length;
 	mr->virt_addr = virt_addr;
 	mr->access = access;
+	tbv_mr_build_sg_index(mr);
 	ret = tbv_mr_publish(mr, pd);
 	if (ret) {
 		ib_umem_release(mr->umem);
+		kvfree(mr->sg_index);
 		kfree(mr);
 		return ERR_PTR(ret);
 	}
@@ -9627,12 +10462,73 @@ static struct ib_mr *tbv_reg_user_mr(struct ib_pd *pd, u64 start, u64 length,
  * Layer 2 (GPU-direct): register a dma-buf (e.g. ROCm GPU VRAM exported via
  * hipMemGetHandleForAddressRange) as an MR. ib_umem_dmabuf_get_pinned attaches
  * the dma-buf to pd->device->dma_device (= the USB4 NHI, c5:00.6) and maps it
- * into the NHI IOMMU domain. The mr->dmabuf flag routes every CPU-access helper
- * (copy_to/copy_from/page_from_addr/send-gather) to a clean -EOPNOTSUPP so GPU
- * device pages are NEVER touched by the CPU (no oops). The real GPU->wire DMA
- * path (feed the dma-buf sgt DMA addrs to the NHI frame post) is the remaining
- * datapath work; this cut proves registration + NHI dma_buf_attach succeed.
+ * into the NHI IOMMU domain. Datapath (2026-12-16):
+ *  - TX (RDMA_WRITE[_IMM], SEND[_IMM]): raw page stream, NHI reads the dma-buf
+ *    sgt DMA addresses directly, no CPU copy. If that path cannot be used
+ *    the WR fails with -EOPNOTSUPP instead of falling back to a CPU copy.
+ *  - RX (RECV SGE, WRITE target): memcpy into the dma_buf_vmap mapping taken
+ *    here, then wmb() before the CQE. Without a vmap, RX returns -EOPNOTSUPP.
  */
+/*
+ * Attaches and maps a dma-buf MR's range for the NHIs of the other native
+ * links too (2026-12-17), so a SEND striped over every link to the peer host
+ * (raw_stripe_links) posts addresses mapped for each path's NHI: each NHI is
+ * its own IOMMU group (c5:00.5, c5:00.6 on the ZBooks, DMA-FQ). Best effort:
+ * without a mapping, that NHI's links are left out of the stripe.
+ */
+static void tbv_mr_map_dmabuf_other_nhis(struct tbv_mr *mr, struct ib_pd *pd,
+					 struct device *primary, u64 offset,
+					 u64 length, int fd, int access)
+{
+	struct tbv_state *state = tbv_ibdev_state(pd->device);
+	struct device *devs[TBV_MR_MAX_ALT_MAPS];
+	struct tbv_peer *peer;
+	u32 ndevs = 0;
+	u32 i;
+
+	if (!state)
+		return;
+	mutex_lock(&state->lock);
+	list_for_each_entry(peer, &state->peers, node) {
+		struct device *dev;
+
+		/* tb_ring_dma_device() of this link's rings. */
+		if (peer->backend != TBV_BACKEND_NATIVE || !peer->xd ||
+		    !peer->xd->tb || !peer->xd->tb->nhi ||
+		    !peer->xd->tb->nhi->dev)
+			continue;
+		dev = peer->xd->tb->nhi->dev;
+		if (dev == primary)
+			continue;
+		for (i = 0; i < ndevs && devs[i] != dev; i++)
+			;
+		if (i < ndevs || ndevs == ARRAY_SIZE(devs))
+			continue;
+		devs[ndevs++] = get_device(dev);
+	}
+	mutex_unlock(&state->lock);
+
+	for (i = 0; i < ndevs; i++) {
+		struct ib_umem_dmabuf *udb;
+
+		udb = ib_umem_dmabuf_get_pinned_with_dma_device(pd->device,
+								devs[i], offset,
+								length, fd,
+								access);
+		if (IS_ERR(udb)) {
+			atomic64_inc(&state->dmabuf_alt_map_fail);
+			pr_warn_ratelimited("dma-buf MR: no mapping for %s (%ld); its links are left out of striped SENDs\n",
+					    dev_name(devs[i]), PTR_ERR(udb));
+			put_device(devs[i]);
+			continue;
+		}
+		atomic64_inc(&state->dmabuf_alt_map);
+		mr->alt_umems[mr->nr_alt_umems] = &udb->umem;
+		mr->alt_devs[mr->nr_alt_umems] = devs[i];
+		mr->nr_alt_umems++;
+	}
+}
+
 static struct ib_mr *tbv_reg_user_mr_dmabuf(struct ib_pd *pd, u64 offset,
 					    u64 length, u64 virt_addr, int fd,
 					    int access, struct ib_dmah *dmah,
@@ -9677,6 +10573,8 @@ static struct ib_mr *tbv_reg_user_mr_dmabuf(struct ib_pd *pd, u64 offset,
 
 	mr->umem = &umem_dmabuf->umem;
 	mr->dmabuf = true;
+	tbv_mr_map_dmabuf_other_nhis(mr, pd, dma_device, offset, length, fd,
+				     access);
 	/* RX GPU-direct: dma-buf 를 CPU 로 매핑(iosys_map)해두면 수신 payload 를 GPU 에 기록 가능.
 	 * 실패 시 RX 는 -EOPNOTSUPP(TX 는 무관). UMA 에선 DRAM 매핑. */
 	if (umem_dmabuf->attach && umem_dmabuf->attach->dmabuf &&
@@ -9701,6 +10599,11 @@ static struct ib_mr *tbv_reg_user_mr_dmabuf(struct ib_pd *pd, u64 offset,
 	mr->dmabuf_offset = offset;
 	ret = tbv_mr_publish(mr, pd);
 	if (ret) {
+		while (mr->nr_alt_umems) {
+			mr->nr_alt_umems--;
+			ib_umem_release(mr->alt_umems[mr->nr_alt_umems]);
+			put_device(mr->alt_devs[mr->nr_alt_umems]);
+		}
 		ib_umem_release(mr->umem);	/* handles dma-buf umem */
 		kfree(mr);
 		return ERR_PTR(ret);
@@ -9722,6 +10625,104 @@ static int tbv_dereg_mr(struct ib_mr *ibmr, struct ib_udata *udata)
 
 	tbv_mr_put(mr);
 	return 0;
+}
+
+/*
+ * Counters readable without root (2026-12-18): RDMA hw_counters of each
+ * device, /sys/class/infiniband/<dev>/hw_counters/<name>. The global
+ * tbv_state counters (hwstats.h, same names as the debugfs summary) are the
+ * same on every device; the path_* counters are those of the device's own
+ * rail (one lane of one link), as on the debugfs peers lines.
+ */
+static const size_t tbv_hw_state_off[] = {
+#define TBV_HWSTAT_STATE(f) offsetof(struct tbv_state, f),
+#include "hwstats.h"
+#undef TBV_HWSTAT_STATE
+};
+
+enum {
+	TBV_HW_PATH_ENQUEUED,
+	TBV_HW_PATH_POSTED,
+	TBV_HW_PATH_COMPLETED,
+	TBV_HW_PATH_DROPPED,
+	TBV_HW_PATH_CREDIT_STALLS,
+	TBV_HW_PATH_CREDIT_RECEIVED,
+	TBV_HW_PATH_TX_CREDITS,
+	TBV_HW_PATH_TX_CREDIT_MAX,
+	TBV_HW_PATH_TX_DATA_QUEUED,
+	TBV_HW_PATH_RX_COMPLETED,
+	TBV_HW_PATH_RAW_CANCEL_KEPT,
+	TBV_HW_PATH_RX_RAW_PENDING,
+	TBV_HW_PATH_N,
+};
+
+static const struct rdma_stat_desc tbv_hw_stat_descs[] = {
+#define TBV_HWSTAT_STATE(f) { .name = #f },
+#include "hwstats.h"
+#undef TBV_HWSTAT_STATE
+	{ .name = "path_data_tx_enqueued" },
+	{ .name = "path_data_tx_posted" },
+	{ .name = "path_data_tx_completed" },
+	{ .name = "path_data_tx_dropped" },
+	{ .name = "path_data_tx_credit_stalls" },
+	{ .name = "path_data_tx_credit_received" },
+	{ .name = "path_tx_credits" },
+	{ .name = "path_tx_credit_max" },
+	{ .name = "path_tx_data_queued" },
+	{ .name = "path_data_rx_completed" },
+	{ .name = "path_tx_raw_cancel_kept" },
+	{ .name = "path_rx_raw_pending" },
+};
+
+static_assert(ARRAY_SIZE(tbv_hw_stat_descs) ==
+	      ARRAY_SIZE(tbv_hw_state_off) + TBV_HW_PATH_N);
+
+static struct rdma_hw_stats *tbv_alloc_hw_device_stats(struct ib_device *ibdev)
+{
+	return rdma_alloc_hw_stats_struct(tbv_hw_stat_descs,
+					  ARRAY_SIZE(tbv_hw_stat_descs),
+					  RDMA_HW_STATS_DEFAULT_LIFESPAN);
+}
+
+static int tbv_get_hw_stats(struct ib_device *ibdev,
+			    struct rdma_hw_stats *stats, u32 port, int index)
+{
+	struct tbv_ibdev *dev = tbv_to_ibdev(ibdev);
+	struct tbv_state *state = dev->state;
+	struct tbv_rail *rail = READ_ONCE(dev->rail);
+	const u32 nstate = ARRAY_SIZE(tbv_hw_state_off);
+	u64 *v = stats->value;
+	u32 i;
+
+	for (i = 0; i < nstate; i++)
+		v[i] = atomic64_read((atomic64_t *)((char *)state +
+						    tbv_hw_state_off[i]));
+	v += nstate;
+	memset(v, 0, TBV_HW_PATH_N * sizeof(*v));
+	if (rail) {
+		struct tbv_path *path = &rail->path;
+
+		v[TBV_HW_PATH_ENQUEUED] = atomic64_read(&path->data_tx_enqueued);
+		v[TBV_HW_PATH_POSTED] = atomic64_read(&path->data_tx_posted);
+		v[TBV_HW_PATH_COMPLETED] =
+			atomic64_read(&path->data_tx_completed);
+		v[TBV_HW_PATH_DROPPED] = atomic64_read(&path->data_tx_dropped);
+		v[TBV_HW_PATH_CREDIT_STALLS] =
+			atomic64_read(&path->data_tx_credit_stalls);
+		v[TBV_HW_PATH_CREDIT_RECEIVED] =
+			atomic64_read(&path->data_tx_credit_received);
+		v[TBV_HW_PATH_TX_CREDITS] =
+			READ_ONCE(path->tx_remote_data_credits);
+		v[TBV_HW_PATH_TX_CREDIT_MAX] =
+			READ_ONCE(path->tx_remote_data_credit_max);
+		v[TBV_HW_PATH_TX_DATA_QUEUED] = READ_ONCE(path->tx_data_queued);
+		v[TBV_HW_PATH_RX_COMPLETED] =
+			atomic64_read(&path->data_rx_completed);
+		v[TBV_HW_PATH_RAW_CANCEL_KEPT] =
+			atomic64_read(&path->tx_raw_cancel_kept);
+		v[TBV_HW_PATH_RX_RAW_PENDING] = READ_ONCE(path->rx_raw_pending);
+	}
+	return stats->num_counters;
 }
 
 static const struct ib_device_ops tbv_ibdev_ops = {
@@ -9762,6 +10763,8 @@ static const struct ib_device_ops tbv_ibdev_ops = {
 	.reg_user_mr = tbv_reg_user_mr,
 	.reg_user_mr_dmabuf = tbv_reg_user_mr_dmabuf,
 	.dereg_mr = tbv_dereg_mr,
+	.alloc_hw_device_stats = tbv_alloc_hw_device_stats,
+	.get_hw_stats = tbv_get_hw_stats,
 
 	INIT_RDMA_OBJ_SIZE(ib_ucontext, tbv_ucontext, base),
 	INIT_RDMA_OBJ_SIZE(ib_pd, tbv_pd, base),

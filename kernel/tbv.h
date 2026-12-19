@@ -26,6 +26,12 @@
 #define TBV_ETH_ALEN 6
 #define TBV_NATIVE_PROTOCOL_KEY "tbverbs"
 #define TBV_NATIVE_MAX_LANES 4
+/*
+ * Paths one QP may spread a large dma-buf SEND over (2026-12-17): the lanes
+ * of every link (cable) to its host, which the remote side names in native
+ * control (remote_host_id).
+ */
+#define TBV_NATIVE_MAX_DATA_PATHS (2 * TBV_NATIVE_MAX_LANES)
 #define TBV_DATA_PDF_FRAME_START 1
 #define TBV_DATA_PDF_FRAME_END 3
 #define TBV_NATIVE_PRTCID 1
@@ -213,6 +219,12 @@ struct tbv_path {
 	struct delayed_work tx_poll_work;
 	struct delayed_work rx_supp_poll_work;
 	struct work_struct rx_wq_work;
+	/*
+	 * One consumer of the RX ring at a time (2026-12-16): the RX works and
+	 * tbv_path_rx_busy_poll take it around tb_ring_poll + frame callbacks,
+	 * so frames are still handled in ring order.
+	 */
+	struct mutex rx_poll_lock;
 	struct workqueue_struct *rx_wq;
 	atomic_t tx_inflight;
 	atomic64_t data_tx_enqueued;
@@ -232,6 +244,15 @@ struct tbv_path {
 	u64 rx_credit_cum_sent;	/* RX completion only */
 	atomic64_t data_rx_completed;
 	atomic64_t data_rx_canceled;
+	/* Frames of a started raw stream kept by a cancel (2026-12-17). */
+	atomic64_t tx_raw_cancel_kept;
+	/*
+	 * Data frames counted in data_tx_enqueued that ended without being
+	 * counted in data_tx_completed (cancel, failed post, ring cancel,
+	 * path flush), 2026-12-18: enqueued - completed - dropped = frames
+	 * still queued or on the ring.
+	 */
+	atomic64_t data_tx_dropped;
 	atomic64_t data_rx_credit_sent;
 	atomic64_t data_rx_credit_send_error;
 	atomic64_t data_rx_repost_failed;
@@ -241,6 +262,7 @@ struct tbv_path {
 	atomic64_t rx_supp_poll_completed;
 	atomic64_t rx_wq_calls;
 	atomic64_t rx_wq_completed;
+	atomic64_t rx_busy_poll_completed;
 	atomic64_t rx_wq_spin_hits;
 	atomic64_t rx_wq_unmasks;
 	unsigned long rx_supp_poll_until;
@@ -254,6 +276,7 @@ struct tbv_path {
 	u32 rx_raw_done;
 	u32 rx_raw_remaining;
 	u64 rx_raw_base;
+	u32 rx_raw_frag_base;	/* the raw (sub-)stream's first byte in the message */
 	bool rx_raw_pending;
 	bool tx_poll_enabled;
 	bool rx_supp_poll_enabled;
@@ -345,6 +368,13 @@ struct tbv_peer {
 	struct mutex control_lock;
 	u32 native_qp_rr_rail_id;
 	u32 nr_rails;
+	/*
+	 * Host identity the remote side sent in native control (protected by
+	 * state->lock). Peers with the same one are links to the same host,
+	 * and a QP may spread data over the rails of all of them.
+	 */
+	u8 remote_host_id[16];
+	bool remote_host_known;
 };
 
 static inline bool tbv_rail_data_ready(const struct tbv_rail *rail)
@@ -501,6 +531,12 @@ struct tbv_state {
 	bool verbs_registered;
 	bool native_control_registered;
 	bool native_control_source_aware;
+	/*
+	 * Native control messages name their source link and host, so links
+	 * are told apart even by a source-blind XDomain handler.
+	 */
+	bool native_control_ids;
+	u8 native_host_id[16];
 	bool native_legacy_multicable_warned;
 	bool apple_rails_wait_tbnet;
 	bool apple_rails_pending;
@@ -524,6 +560,60 @@ struct tbv_state {
 	atomic64_t data_wr_no_recv_credit;
 	atomic64_t data_wr_copied;
 	atomic64_t data_wr_zcopy;
+	/* dma-buf SENDs striped over more than one link (2026-12-17). */
+	atomic64_t data_wr_stripe_links;
+	/*
+	 * 2026-12-18, first posts only: large dma-buf SENDs striped over two
+	 * or more paths, and those the raw_stripe_links_gate kept on their
+	 * own link because an earlier send was not acknowledged yet.
+	 */
+	atomic64_t data_wr_stripe_lanes;
+	atomic64_t data_wr_stripe_lanes_bytes;
+	atomic64_t data_wr_stripe_gated;
+	atomic64_t data_wr_stripe_gated_bytes;
+	/*
+	 * 2026-12-18, readable without root (hw_counters): native post_send
+	 * calls and the ns they took (whole call / frame posting part), and
+	 * how often the state lock was busy when a post or a control frame
+	 * (ACK) picked its path, with the ns spent waiting for it.
+	 */
+	atomic64_t data_wr_post_calls;
+	atomic64_t data_wr_post_ns;
+	atomic64_t data_wr_post_frames_ns;
+	atomic64_t lock_post_contended;
+	atomic64_t lock_post_wait_ns;
+	atomic64_t lock_ctrl_contended;
+	atomic64_t lock_ctrl_wait_ns;
+	atomic64_t path_select_nolock_used;
+	/* 2026-12-18: frames of a striped raw stream shorter than a page that are not its last (sender). */
+	atomic64_t data_wr_raw_short_mid;
+	/*
+	 * 2026-12-18: RX descriptors the NHI marked CRC error / buffer overrun
+	 * (tbv did not look at them before; such a frame in a raw stream
+	 * shifts the stream). Counted and logged; since test9 (rx_drop_flagged,
+	 * default Y) such a frame is dropped as lost (data_rx_desc_flag_dropped)
+	 * instead of being processed: a CRC-flagged full-length frame used to be
+	 * placed as data (DS41 Gufo answer changed, 2026-12-18 15:26:52).
+	 */
+	atomic64_t data_rx_desc_crc_error;
+	atomic64_t data_rx_desc_overrun;
+	atomic64_t data_rx_desc_flag_dropped;
+	/*
+	 * 2026-12-18 raw_resync: a raw header found where a raw stream still
+	 * expected payload (a frame of the old stream was lost), credits
+	 * returned for frames that failed header parsing (each consumed a
+	 * sender data credit), striped fragments dropped without an error ACK.
+	 */
+	atomic64_t data_rx_raw_resync;
+	atomic64_t data_rx_bad_header_credit;
+	atomic64_t data_rx_striped_dropped;
+	/* raw_resync: placements of a message thrown away for its retransmission. */
+	atomic64_t data_rx_placed_invalidated;
+	/* raw_resync: in-order raw SEND/WRITE failed (fail-stop) on a break. */
+	atomic64_t data_rx_raw_broken_failed;
+	/* dma-buf MRs also mapped for another NHI, and failed attempts. */
+	atomic64_t dmabuf_alt_map;
+	atomic64_t dmabuf_alt_map_fail;
 	atomic64_t data_wr_zcopy_fallback;
 	atomic64_t data_wr_zcopy_fallback_striping;
 	atomic64_t data_wr_zcopy_fallback_unsafe_sge;
@@ -683,7 +773,12 @@ struct tb_ring;
 struct tb_xdomain;
 typedef void (*tbv_path_tx_done_fn)(void *ctx, int status);
 typedef int (*tbv_path_tx_fill_fn)(void *ctx, void *dst, u32 len);
-typedef int (*tbv_path_next_page_fn)(void *ctx, struct page **page,
+/*
+ * dma_dev: the NHI of the path the page goes out on (a premapped dma-buf
+ * address must be mapped for it; 2026-12-17, links on two NHIs).
+ */
+typedef int (*tbv_path_next_page_fn)(void *ctx, struct device *dma_dev,
+				     struct page **page,
 				     u32 *page_off, u32 *length,
 				     dma_addr_t *dma, bool *premapped,
 				     tbv_path_tx_done_fn *done,
@@ -691,6 +786,11 @@ typedef int (*tbv_path_next_page_fn)(void *ctx, struct page **page,
 #define TBV_PATH_SEND_CONTROL	BIT(0)
 #define TBV_PATH_SEND_DEFER	BIT(1)
 extern const uuid_t tbv_native_service_uuid;
+extern bool tbv_raw_resync;	/* path.c, module parameter raw_resync, 2026-12-18 */
+struct tbv_state;
+struct tbv_path;
+void tbv_ibdev_rx_raw_broken(struct tbv_state *state, struct tbv_path *path,
+			     u32 dest_qp, u32 psn);
 
 int tbv_config_parse(struct tbv_config *cfg, const char *compat,
 		     const char *profile, const char *tbnet,
@@ -853,12 +953,19 @@ int tbv_path_send_marked_fill(struct tbv_path *path, u32 len,
 			      u8 sof, u8 eof, unsigned int flags,
 			      tbv_path_tx_fill_fn fill, void *fill_ctx,
 			      tbv_path_tx_done_fn done, void *done_ctx);
+u32 tbv_path_rx_busy_poll(struct tbv_path *path, u32 budget);
 int tbv_path_send_page_stream(struct tbv_path *path,
 			      const struct tbv_native_data_header *hdr,
 			      u32 total_length, unsigned int flags,
 			      tbv_path_tx_done_fn meta_done,
 			      void *meta_done_ctx,
 			      tbv_path_next_page_fn next, void *next_ctx);
+int tbv_path_send_page_stream_multi(struct tbv_path **paths, u32 npaths,
+				    const struct tbv_native_data_header *hdr,
+				    u32 total_length, unsigned int flags,
+				    tbv_path_tx_done_fn meta_done,
+				    void *meta_done_ctx,
+				    tbv_path_next_page_fn next, void *next_ctx);
 void tbv_path_kick_tx(struct tbv_path *path);
 typedef void (*tbv_path_eth_hdr_fn)(void *hdr_ctx, u32 offset, u32 len,
 				    bool last, u8 *hdr);

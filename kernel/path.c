@@ -22,6 +22,8 @@
  */
 #define TBV_APPLE_RING_SIZE 1024
 #define TBV_DATA_FRAME_SIZE SZ_4K
+/* Most payload frames in one raw sub-stream (2 MiB of 4 KiB pages). */
+#define TBV_PATH_RAW_SUB_FRAMES 512
 #define TBV_CONTROL_FRAME_SIZE 256
 /* Max ETH frames waiting on one path's tx_eth_queue. */
 #define TBV_ETH_QUEUE_LIMIT 512
@@ -105,6 +107,53 @@ static bool apple_tx_e2e;
 module_param(apple_tx_e2e, bool, 0644);
 MODULE_PARM_DESC(apple_tx_e2e,
 		 "Enable E2E flow control on Apple-compatible TX rings");
+
+/*
+ * 2026-12-18 (test): Y = 2b88866's equal sub-streams (a multiple of the
+ * path count, first path turning with the PSN; a 1-1.5 MiB message is
+ * split too). N = f8e0913's split (sub-streams of up to sub_max frames,
+ * from paths[0]; such a message stays one sub-stream). Under GPU memory
+ * load striped messages lost a frame on 12-18 (dsr-rnr); this tells the
+ * two splits apart without a reload.
+ */
+/*
+ * 2026-12-18: frames of a raw stream carry no header, so one lost frame
+ * shifts the rest of the stream and swallows the next header (seen under GPU
+ * memory load with striped messages, dsr-rnr). With raw_resync any frame
+ * that carries a tbv header (magic, version and header size: a 64-bit
+ * signature raw payload practically never starts with) ends the stream and
+ * is then handled as a framed frame (raw header, control, ACK, another QP's
+ * data); the broken message is invalidated (striped: the retransmission
+ * rewrites it) or failed (in order: fail-stop), see tbv_ibdev_rx_raw_broken.
+ * A frame that fails header parsing still returns its data credit (each one
+ * leaked a credit before: 167/768 left on one lane after a few failures).
+ */
+bool tbv_raw_resync = true;
+module_param_named(raw_resync, tbv_raw_resync, bool, 0644);
+MODULE_PARM_DESC(raw_resync,
+		 "Recover from a lost raw-stream frame: a frame carrying a tbv header ends the stream, the broken message is invalidated (striped) or failed (in order), unparsable payload frames return their credit, bad striped fragments get no error ACK. Default Y; read per frame (2026-12-18).");
+
+/*
+ * 2026-12-18 test9: an RX descriptor the NHI marked RING_DESC_CRC_ERROR or
+ * RING_DESC_BUFFER_OVERRUN carries untrustworthy contents. Before, such a
+ * frame was only counted and then processed: a full-length (4096 B)
+ * CRC-flagged raw payload frame was placed as data, silently (B 15:26:52,
+ * one Gufo answer changed). With Y it is treated as LOST: never placed or
+ * parsed for its contents; inside a raw stream the stream ends and the
+ * message is reported broken (striped: invalidated, the sender's retransmit
+ * rewrites it; in order: failed, fail-stop); its RX data credit is returned
+ * as if it had been processed. Meant together with raw_resync=Y (the frames
+ * after a dropped raw header are then dropped with their credit).
+ */
+static bool rx_drop_flagged = true;
+module_param(rx_drop_flagged, bool, 0644);
+MODULE_PARM_DESC(rx_drop_flagged,
+		 "Drop RX frames whose NHI descriptor reports CRC error or buffer overrun as lost (raw stream ends, message invalidated/failed, credit returned). Only acts while raw_resync=Y. Default Y; N = process them as data like before test9 (2026-12-18).");
+
+static bool raw_stripe_equal = true;
+module_param(raw_stripe_equal, bool, 0644);
+MODULE_PARM_DESC(raw_stripe_equal,
+		 "Striped raw SENDs: Y equal sub-streams over all paths (2b88866, default), N up to sub_max frames each from the first path (f8e0913). Read per post (test, 2026-12-18).");
 
 static bool apple_rx_raw_mode;
 module_param(apple_rx_raw_mode, bool, 0644);
@@ -193,6 +242,8 @@ struct tbv_tx_packet {
 	u8 sof;
 	u8 eof;
 	u32 start_credit_group_frames;
+	/* raw_stream_start: frames of this raw (sub-)stream, header included */
+	u32 raw_group_frames;
 	unsigned long queued_jiffies;
 	bool control;
 	bool pooled;
@@ -203,6 +254,8 @@ struct tbv_tx_packet {
 	bool raw_stream_start;
 	bool raw_stream_end;
 	bool raw_stream_counted;
+	/* Counted in path->data_tx_enqueued, not yet completed or dropped. */
+	bool enq_counted;
 	bool eth;	/* queued on tx_eth_queue (tbv over ether) */
 	/* stage != NULL: buf 없음, 머리(stage_hdr_len 바이트)는 control_buf 에, 나머지는 스테이징 때 stage() 로 */
 	tbv_path_tx_stage_fn stage;
@@ -297,6 +350,11 @@ static void tbv_path_tx_packet_release(struct tbv_tx_packet *packet, int status)
 {
 	struct tbv_path *path = packet->path;
 	unsigned long flags;
+
+	if (packet->enq_counted) {
+		packet->enq_counted = false;
+		atomic64_inc(&path->data_tx_dropped);
+	}
 
 	if (packet->zcopy && packet->unmap_dma) {
 		struct device *dma_dev = tb_ring_dma_device(path->tx_ring);
@@ -809,6 +867,7 @@ void tbv_path_init(struct tbv_path *path,
 	INIT_DELAYED_WORK(&path->rx_supp_poll_work,
 			  tbv_path_rx_supp_poll_work);
 	INIT_WORK(&path->rx_wq_work, tbv_path_rx_wq_work);
+	mutex_init(&path->rx_poll_lock);
 	atomic_set(&path->tx_inflight, 0);
 	path->local_transmit_path = -1;
 	path->local_tx_hop = -1;
@@ -834,6 +893,7 @@ void tbv_path_reset(struct tbv_path *path)
 	INIT_DELAYED_WORK(&path->rx_supp_poll_work,
 			  tbv_path_rx_supp_poll_work);
 	INIT_WORK(&path->rx_wq_work, tbv_path_rx_wq_work);
+	mutex_init(&path->rx_poll_lock);
 	atomic_set(&path->tx_inflight, 0);
 	path->local_transmit_path = -1;
 	path->local_tx_hop = -1;
@@ -883,6 +943,7 @@ static void tbv_path_tx_complete(struct tb_ring *ring, struct ring_frame *frame,
 					&path->control_tx_queue_max_ms, age_ms);
 			} else {
 				atomic64_inc(&path->data_tx_completed);
+				packet->enq_counted = false;
 			}
 		}
 	if (packet) {
@@ -934,11 +995,13 @@ static void tbv_path_rx_supp_poll_work(struct work_struct *work)
 		return;
 
 	atomic64_inc(&path->rx_supp_poll_calls);
+	mutex_lock(&path->rx_poll_lock);
 	while ((frame = tb_ring_poll(ring))) {
 		if (frame->callback)
 			frame->callback(ring, frame, false);
 		completed++;
 	}
+	mutex_unlock(&path->rx_poll_lock);
 	if (completed)
 		atomic64_add(completed, &path->rx_supp_poll_completed);
 
@@ -965,6 +1028,7 @@ static void tbv_path_rx_wq_work(struct work_struct *work)
 		return;
 
 	atomic64_inc(&path->rx_wq_calls);
+	mutex_lock(&path->rx_poll_lock);
 	for (;;) {
 		while (completed < TBV_RX_WQ_BUDGET &&
 		       (frame = tb_ring_poll(ring))) {
@@ -1019,6 +1083,7 @@ static void tbv_path_rx_wq_work(struct work_struct *work)
 			frame->callback(ring, frame, false);
 		completed++;
 	}
+	mutex_unlock(&path->rx_poll_lock);
 	if (completed)
 		atomic64_add(completed, &path->rx_wq_completed);
 	if (spin_hits)
@@ -1040,9 +1105,43 @@ static void tbv_path_rx_start_raw(struct tbv_path *path,
 	path->rx_raw_imm_data = hdr->imm_data;
 	path->rx_raw_rkey = hdr->rkey;
 	path->rx_raw_base = hdr->remote_addr;
+	path->rx_raw_frag_base = hdr->frag_offset;
 	path->rx_raw_done = 0;
 	path->rx_raw_remaining = hdr->length;
 	path->rx_raw_pending = hdr->length != 0;
+}
+
+/*
+ * raw_resync: inside a raw stream, a frame that parses as a tbv header is
+ * not payload; the stream lost a frame. End it, let the receiver drop or
+ * fail its message, and return true so the caller handles the frame as a
+ * framed one. 2026-12-18 review: the first version only looked at 48 B
+ * frames, so a lost page followed by another QP's 4096 B data frame (or a
+ * header at remaining == 48) still completed a message with a wrong page.
+ */
+static bool tbv_path_rx_break_on_header(struct tbv_path *path,
+					struct tbv_state *state,
+					const void *buf, u32 len)
+{
+	struct tbv_native_data_header hdr;
+
+	if (tbv_native_data_parse_header(buf, len, &hdr))
+		return false;
+	atomic64_inc(&state->data_rx_raw_resync);
+	pr_warn_ratelimited("native raw stream broken: lane lost a frame (old psn=%u qp=0x%x base=%u done=%u remaining=%u, next frame op=%u psn=%u len=%u)\n",
+			    path->rx_raw_psn, path->rx_raw_dest_qp,
+			    path->rx_raw_frag_base, path->rx_raw_done,
+			    path->rx_raw_remaining, hdr.opcode, hdr.psn, len);
+	{
+		/* End the stream first, as tbv_path_rx_raw_payload does. */
+		const u32 qpn = path->rx_raw_dest_qp;
+		const u32 psn = path->rx_raw_psn;
+
+		path->rx_raw_pending = false;
+		path->rx_raw_remaining = 0;
+		tbv_ibdev_rx_raw_broken(state, path, qpn, psn);
+	}
+	return true;
 }
 
 static void tbv_path_rx_raw_payload(struct tbv_path *path,
@@ -1070,6 +1169,7 @@ static void tbv_path_rx_raw_payload(struct tbv_path *path,
 	stream.imm_data = path->rx_raw_imm_data;
 	stream.remote_addr = path->rx_raw_base;
 	stream.rkey = path->rx_raw_rkey;
+	stream.frag_offset = path->rx_raw_frag_base;
 
 	ret = tbv_native_data_raw_payload_header(&stream, path->rx_raw_done,
 						 path->rx_raw_remaining, len,
@@ -1082,12 +1182,53 @@ static void tbv_path_rx_raw_payload(struct tbv_path *path,
 		return;
 	}
 
+	/*
+	 * Tell the SEND/WRITE handlers this fragment came from a raw stream:
+	 * SEND takes it in order (4096 B frames), and both accept a raw
+	 * message up to TBV_NATIVE_DATA_MAX_RAW_MSG_SIZE.
+	 */
+	if (hdr.opcode == TBV_NATIVE_DATA_OP_SEND ||
+	    hdr.opcode == TBV_NATIVE_DATA_OP_SEND_IMM ||
+	    hdr.opcode == TBV_NATIVE_DATA_OP_RDMA_WRITE ||
+	    hdr.opcode == TBV_NATIVE_DATA_OP_RDMA_WRITE_IMM)
+		hdr.flags |= TBV_NATIVE_DATA_F_INT_RAW;
+
 	if (len == path->rx_raw_remaining)
 		path->rx_raw_pending = false;
 	path->rx_raw_done += len;
 	path->rx_raw_remaining -= len;
 	if (state)
 		tbv_ibdev_rx_native_frame(state, path, &hdr, payload);
+}
+
+/*
+ * Busy-poll (2026-12-16): a thread waiting in poll_cq on an empty CQ handles
+ * the completed RX frames itself, so a frame does not wait for the ring
+ * interrupt and an RX work wake-up (25-100 us after an idle gap). Takes the
+ * ring only when no RX work holds it; returns the frames handled.
+ */
+u32 tbv_path_rx_busy_poll(struct tbv_path *path, u32 budget)
+{
+	struct ring_frame *frame;
+	struct tb_ring *ring;
+	u32 done = 0;
+
+	if (!mutex_trylock(&path->rx_poll_lock))
+		return 0;
+	ring = READ_ONCE(path->rx_ring);
+	if (ring && !READ_ONCE(path->rx_wq_stopping) &&
+	    (path->state == TBV_PATH_RING_STARTED ||
+	     path->state == TBV_PATH_TUNNEL_ENABLED)) {
+		while (done < budget && (frame = tb_ring_poll(ring))) {
+			if (frame->callback)
+				frame->callback(ring, frame, false);
+			done++;
+		}
+	}
+	mutex_unlock(&path->rx_poll_lock);
+	if (done)
+		atomic64_add(done, &path->rx_busy_poll_completed);
+	return done;
 }
 
 static void tbv_path_zcopy_tx_complete(struct tb_ring *ring,
@@ -1114,13 +1255,43 @@ static void tbv_path_zcopy_tx_complete(struct tb_ring *ring,
 		else
 			atomic64_inc(&state->data_tx_completed);
 	}
-	if (!canceled)
+	if (!canceled) {
 		atomic64_inc(&path->data_tx_completed);
+		packet->enq_counted = false;
+	}
 
 	tbv_path_finish_raw_stream_if_needed(path, packet);
 	tbv_path_tx_packet_release(packet, canceled ? -ECANCELED : 0);
 	atomic_dec(&path->tx_inflight);
 	tbv_path_schedule_tx(path);
+}
+
+/*
+ * RX data credit for a frame dropped because of its descriptor flags: the
+ * same answer the processing below would have given, without acting on the
+ * contents. The sender spent one credit on every frame of an opcode that
+ * consumes credit (tbv_native_data_consumes_rx_credit) and on every
+ * headerless raw payload frame; PATH_CREDIT and ACK frames cost nothing.
+ * Corrupted contents can mislead the parse; the error is at most one credit
+ * either way. A dropped PATH_CREDIT frame loses the credits it carried until
+ * the peer's next cumulative credit frame (F_CREDIT_CUM) brings them back
+ * (tbv_path_credit_from_frame counts the gap as recovered).
+ * Call before the raw stream is ended (reads rx_raw_pending).
+ */
+static u32 tbv_path_rx_flagged_credit(struct tbv_path *path, const void *buf,
+				      u32 len)
+{
+	struct tbv_native_data_header hdr;
+
+	if (len > TBV_DATA_FRAME_SIZE)
+		return 0;	/* processing would count it bad, no credit */
+	if (!tbv_native_data_parse_header(buf, len, &hdr))
+		return tbv_native_data_consumes_rx_credit(hdr.opcode) ? 1 : 0;
+	if (path->rx_raw_pending)
+		return 1;	/* a raw payload frame */
+	if (READ_ONCE(tbv_raw_resync) && len > TBV_NATIVE_DATA_HDR_SIZE)
+		return 1;	/* as the bad_header_credit path below */
+	return 0;
 }
 
 static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
@@ -1134,6 +1305,7 @@ static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
 	u32 return_rx_credits = 0;
 	u32 add_remote_credits = 0;
 	bool was_raw_payload;
+	bool drop_flagged = false;
 
 	if (canceled) {
 		if (state)
@@ -1147,7 +1319,54 @@ static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
 
 	dma_sync_single_for_cpu(tb_ring_dma_device(ring), f->dma,
 				TBV_DATA_FRAME_SIZE, DMA_FROM_DEVICE);
+	if (frame->flags & (RING_DESC_CRC_ERROR | RING_DESC_BUFFER_OVERRUN)) {
+		if (state)
+			atomic64_inc(frame->flags & RING_DESC_CRC_ERROR ?
+					     &state->data_rx_desc_crc_error :
+					     &state->data_rx_desc_overrun);
+		/* The Apple backend keeps its own framing: left as before. */
+		/*
+		 * Only together with raw_resync: the frames after a dropped
+		 * raw-stream frame get their credit back only on that path
+		 * (review of 602ac3f: with raw_resync=N a drop would leak up
+		 * to a sub-stream's worth of credits and stop large streams).
+		 */
+		drop_flagged = state && READ_ONCE(rx_drop_flagged) &&
+			       READ_ONCE(tbv_raw_resync) &&
+			       !(path->rail && path->rail->peer &&
+				 path->rail->peer->backend ==
+				 TBV_BACKEND_APPLE);
+		pr_warn_ratelimited("tbv RX descriptor flags 0x%x len=%u ring=%s raw_pending=%u remaining=%u dropped=%d\n",
+				    frame->flags, len,
+				    dev_name(tb_ring_dma_device(ring)),
+				    path->rx_raw_pending,
+				    path->rx_raw_remaining, drop_flagged);
+	}
+	if (drop_flagged) {
+		/* Lost frame: credit first (reads rx_raw_pending), then end the stream. */
+		return_rx_credits = tbv_path_rx_flagged_credit(path, f->buf, len);
+		atomic64_inc(&state->data_rx_desc_flag_dropped);
+		if (path->rx_raw_pending) {
+			const u32 qpn = path->rx_raw_dest_qp;
+			const u32 psn = path->rx_raw_psn;
+
+			pr_warn_ratelimited("native raw stream broken: flagged frame dropped (psn=%u qp=0x%x base=%u done=%u remaining=%u len=%u flags=0x%x)\n",
+					    psn, qpn, path->rx_raw_frag_base,
+					    path->rx_raw_done,
+					    path->rx_raw_remaining, len,
+					    frame->flags);
+			atomic64_inc(&state->data_rx_raw_resync);
+			path->rx_raw_pending = false;
+			path->rx_raw_remaining = 0;
+			tbv_ibdev_rx_raw_broken(state, path, qpn, psn);
+		}
+		goto repost;
+	}
 	was_raw_payload = path->rx_raw_pending;
+	if (was_raw_payload && state && READ_ONCE(tbv_raw_resync) &&
+	    len <= TBV_DATA_FRAME_SIZE &&
+	    tbv_path_rx_break_on_header(path, state, f->buf, len))
+		was_raw_payload = false;
 	if (len <= TBV_DATA_FRAME_SIZE && state) {
 		struct tbv_native_data_header hdr;
 		int ret;
@@ -1202,7 +1421,8 @@ static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
 				    !hdr.length ||
 				    (hdr.flags & ~(TBV_NATIVE_DATA_F_LAST |
 						   TBV_NATIVE_DATA_F_SOLICITED |
-						   TBV_NATIVE_DATA_F_RAW_STREAM))) {
+						   TBV_NATIVE_DATA_F_RAW_STREAM |
+						   TBV_NATIVE_DATA_F_RAW_STRIPED))) {
 					atomic64_inc(&state->data_rx_bad_frame);
 				} else {
 					return_rx_credits = 1;
@@ -1212,6 +1432,12 @@ static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
 				if (!ret &&
 				    tbv_native_data_consumes_rx_credit(hdr.opcode))
 					return_rx_credits = 1;
+				else if (ret && READ_ONCE(tbv_raw_resync) &&
+					 len > TBV_NATIVE_DATA_HDR_SIZE) {
+					/* A payload frame of a broken raw stream. */
+					return_rx_credits = 1;
+					atomic64_inc(&state->data_rx_bad_header_credit);
+				}
 				tbv_ibdev_rx_frame(state, path, f->buf, len);
 			}
 		}
@@ -1219,6 +1445,7 @@ static void tbv_path_rx_complete(struct tb_ring *ring, struct ring_frame *frame,
 		atomic64_inc(&state->data_rx_bad_frame);
 	}
 
+repost:
 	if (path->state == TBV_PATH_RING_STARTED ||
 	    path->state == TBV_PATH_TUNNEL_ENABLED) {
 		int ret = tbv_path_post_rx_frame(f);
@@ -1602,6 +1829,10 @@ int tbv_path_alloc_rings(struct tbv_path *path, struct tb_xdomain *xd,
 		goto err_out_hop;
 	}
 	path->local_rx_hop = path->rx_ring->hop;
+	/* A new ring starts outside any raw stream (2026-12-17). */
+	path->rx_raw_pending = false;
+	path->rx_raw_remaining = 0;
+	path->rx_raw_done = 0;
 
 	ret = tbv_path_configure_ring_throttling(path);
 	if (ret)
@@ -1801,6 +2032,7 @@ static struct tbv_tx_packet *tbv_path_alloc_pooled_data_packet(
 	packet->raw_stream_end = false;
 	packet->raw_stream_counted = false;
 	packet->start_credit_group_frames = 0;
+	packet->raw_group_frames = 0;
 	packet->stage = NULL;
 	packet->stage_ctx = NULL;
 	return packet;
@@ -1913,6 +2145,7 @@ static int tbv_path_enqueue_data(struct tbv_path *path,
 	list_add_tail(&packet->node, &path->tx_data_queue);
 	path->tx_data_queued++;
 	atomic64_inc(&path->data_tx_enqueued);
+	packet->enq_counted = true;
 	spin_unlock_irqrestore(&path->tx_lock, flags);
 
 	if (!defer_schedule)
@@ -1946,10 +2179,16 @@ static int tbv_path_enqueue_data_list(struct tbv_path *path,
 	}
 
 	list_for_each_entry(packet, packets, node) {
-		packet->start_credit_group_frames = first ? count : 0;
+		/* Each raw sub-stream reserves credits for its own frames. */
+		if (packet->raw_stream_start && packet->raw_group_frames)
+			packet->start_credit_group_frames =
+				packet->raw_group_frames;
+		else
+			packet->start_credit_group_frames = first ? count : 0;
 		packet->queued = true;
 		path->tx_data_queued++;
 		atomic64_inc(&path->data_tx_enqueued);
+		packet->enq_counted = true;
 		first = false;
 	}
 	list_splice_tail_init(packets, &path->tx_data_queue);
@@ -1987,6 +2226,7 @@ static int tbv_path_enqueue_reserved_data_list(struct tbv_path *path,
 		packet->queued = true;
 		path->tx_data_queued++;
 		atomic64_inc(&path->data_tx_enqueued);
+		packet->enq_counted = true;
 		first = false;
 	}
 	list_splice_tail_init(packets, &path->tx_data_queue);
@@ -2474,6 +2714,8 @@ int tbv_path_send_eth_frames(struct tbv_path *path, u32 total_len,
 		ret = -ENOBUFS;
 		goto err;
 	}
+	list_for_each_entry(packet, &frames, node)
+		packet->enq_counted = true;
 	list_splice_tail_init(&frames, &path->tx_eth_queue);
 	path->tx_eth_queued += n;
 	atomic64_add(n, &path->data_tx_enqueued);
@@ -2801,13 +3043,24 @@ int tbv_path_send_owned_list_reserved(struct tbv_path *path,
 						  packet_count, send_flags);
 }
 
-int tbv_path_send_page_stream(struct tbv_path *path,
-			      const struct tbv_native_data_header *hdr,
-			      u32 total_length, unsigned int send_flags,
-			      tbv_path_tx_done_fn meta_done,
-			      void *meta_done_ctx,
-			      tbv_path_next_page_fn next, void *next_ctx)
+/*
+ * Sends one message as raw (sub-)streams. With more than one path (lanes to
+ * the same peer, 2026-12-16), sub-stream j goes to paths[j % npaths], every
+ * header carries TBV_NATIVE_DATA_F_RAW_STRIPED and the receiver places the
+ * fragments wherever they arrive: one ring is one CPU's frame handling on
+ * each end, so a large dma-buf SEND is CPU-bound on one ring when the GPU
+ * holds the SoC's power (Gufo TP prefill, 12-16: 3.7 vs 4.9 GHz, 20 MiB in
+ * 7.8 instead of 5.6 ms). Striping needs sub-streams and a peer with
+ * TBV_NATIVE_WIRE_CAP_RAW_STRIPE on every path; otherwise paths[0] alone.
+ */
+int tbv_path_send_page_stream_multi(struct tbv_path **paths, u32 npaths,
+				    const struct tbv_native_data_header *hdr,
+				    u32 total_length, unsigned int send_flags,
+				    tbv_path_tx_done_fn meta_done,
+				    void *meta_done_ctx,
+				    tbv_path_next_page_fn next, void *next_ctx)
 {
+	struct tbv_path *path = npaths ? paths[0] : NULL;
 	struct device *dma_dev;
 	LIST_HEAD(packets);
 	u32 prepared = 0;
@@ -2816,6 +3069,10 @@ int tbv_path_send_page_stream(struct tbv_path *path,
 	u32 max_raw_payload;
 	struct tbv_native_data_header stream_hdr;
 	u8 *hdr_buf;
+	u32 sub_max;
+	u32 enqueued = 0;
+	u32 sub_index = 0;
+	bool striped = false;
 	int ret;
 
 	if (!path || !hdr || !next || !total_length) {
@@ -2826,7 +3083,7 @@ int tbv_path_send_page_stream(struct tbv_path *path,
 		ret = -EINVAL;
 		goto err_meta_done;
 	}
-	if (total_length > TBV_NATIVE_DATA_MAX_MSG_SIZE) {
+	if (total_length > TBV_NATIVE_DATA_MAX_RAW_MSG_SIZE) {
 		ret = -EMSGSIZE;
 		goto err_meta_done;
 	}
@@ -2834,8 +3091,11 @@ int tbv_path_send_page_stream(struct tbv_path *path,
 		ret = -ENOTCONN;
 		goto err_meta_done;
 	}
+	/* WRITE and (dma-buf) SEND raw frames carry a full 4096 B page each. */
 	if (hdr->opcode == TBV_NATIVE_DATA_OP_RDMA_WRITE ||
-	    hdr->opcode == TBV_NATIVE_DATA_OP_RDMA_WRITE_IMM)
+	    hdr->opcode == TBV_NATIVE_DATA_OP_RDMA_WRITE_IMM ||
+	    hdr->opcode == TBV_NATIVE_DATA_OP_SEND ||
+	    hdr->opcode == TBV_NATIVE_DATA_OP_SEND_IMM)
 		max_raw_payload = TBV_DATA_FRAME_SIZE;
 	else
 		max_raw_payload = TBV_NATIVE_DATA_MAX_PAYLOAD;
@@ -2846,98 +3106,227 @@ int tbv_path_send_page_stream(struct tbv_path *path,
 		goto err_meta_done;
 	}
 
-	hdr_buf = kzalloc(TBV_NATIVE_DATA_HDR_SIZE, GFP_KERNEL);
-	if (!hdr_buf) {
-		ret = -ENOMEM;
-		goto err_release;
-	}
+	/*
+	 * A raw stream holds the path's control frames (credit returns, ACKs)
+	 * until it ends, so it starts only once the credits for all its frames
+	 * are here (see tbv_path_tx_schedule). A stream of more frames than the
+	 * peer's credit window can never start, and one near the window may not
+	 * either, because the receiver returns credits in batches: a 4 MiB
+	 * dma-buf SEND (1026 frames, window 768) stalled on 12-16. With a peer
+	 * that places sub-streams (TBV_NATIVE_WIRE_CAP_RAW_SUB), cut the message
+	 * into raw sub-streams of at most half the window, each with its own
+	 * header (frag_offset = its first byte, LAST only on the final one);
+	 * control frames pass between them. Without that peer, one stream.
+	 */
+	sub_max = U32_MAX;
+	if (meta_done_ctx && path->rail &&
+	    (READ_ONCE(path->rail->remote_caps) & TBV_NATIVE_WIRE_CAP_RAW_SUB)) {
+		u32 window = READ_ONCE(path->tx_remote_data_credit_max);
 
-	stream_hdr = *hdr;
-	stream_hdr.length = total_length;
-	stream_hdr.flags |= TBV_NATIVE_DATA_F_LAST |
-			    TBV_NATIVE_DATA_F_RAW_STREAM;
-	ret = tbv_native_data_build_header(hdr_buf, TBV_NATIVE_DATA_HDR_SIZE,
-					   &stream_hdr);
-	if (ret < 0) {
-		kfree(hdr_buf);
-		goto err_release;
+		sub_max = window ? clamp_t(u32, window / 2, 16,
+					   TBV_PATH_RAW_SUB_FRAMES) :
+				   TBV_PATH_RAW_SUB_FRAMES;
 	}
+	if (sub_max != U32_MAX && npaths > 1) {
+		const u32 need = TBV_NATIVE_WIRE_CAP_RAW_SUB |
+				 TBV_NATIVE_WIRE_CAP_RAW_STRIPE;
+		u32 i;
 
-	packet = tbv_path_alloc_data_packet_owned(path, hdr_buf,
-						  TBV_NATIVE_DATA_HDR_SIZE,
-						  meta_done, meta_done_ctx);
-	if (!packet) {
-		kfree(hdr_buf);
-		ret = -ENOMEM;
-		goto err_release;
+		striped = true;
+		for (i = 0; i < npaths; i++) {
+			struct tbv_path *p = paths[i];
+			u32 window;
+
+			if (!p || !p->tx_ring || !p->rail ||
+			    (READ_ONCE(p->rail->remote_caps) & need) != need) {
+				striped = false;
+				break;
+			}
+			window = READ_ONCE(p->tx_remote_data_credit_max);
+			if (window)
+				sub_max = min_t(u32, sub_max,
+						clamp_t(u32, window / 2, 16,
+							TBV_PATH_RAW_SUB_FRAMES));
+		}
 	}
-	packet->raw_stream_start = true;
-	list_add_tail(&packet->node, &packets);
-	packet_count++;
+	if (!striped)
+		npaths = 1;
+	if (striped && READ_ONCE(raw_stripe_equal)) {
+		/*
+		 * 2026-12-17: equal sub-streams, a multiple of npaths of them, and
+		 * the first one on a path that turns with the PSN. With up to
+		 * sub_max frames each, a 32 MiB message (8192 frames, sub_max 384)
+		 * was 22 sub-streams, 6/6/5/5 over four paths, always starting on
+		 * paths[0]. Suspected (not measured): the lighter lanes run ahead
+		 * into the next message, whose fragments the receiver buffers and
+		 * copies twice (12-17 bulk 512 MiB: 6.4 or 2.8-3.9 GB/s, two
+		 * modes). A 1 MiB message, one sub-stream before, now goes over
+		 * all paths as well.
+		 */
+		u32 frames = DIV_ROUND_UP(total_length, max_raw_payload);
+		u32 nsub = roundup(DIV_ROUND_UP(frames, sub_max), npaths);
+
+		sub_max = DIV_ROUND_UP(frames, nsub);
+		sub_index = hdr->psn % npaths;
+	}
+	/* Only sub-streams to a RAW_SUB peer may exceed MAX_MSG_SIZE. */
+	if (sub_max == U32_MAX && total_length > TBV_NATIVE_DATA_MAX_MSG_SIZE) {
+		ret = -EMSGSIZE;
+		goto err_meta_done;
+	}
 
 	while (prepared < total_length) {
-		tbv_path_tx_done_fn done = NULL;
-		struct page *page = NULL;
-		void *done_ctx = NULL;
-		bool last;
-		bool premapped = false;
-		dma_addr_t dma = 0;
-		u32 page_off = 0;
-		u32 len = 0;
+		struct tbv_tx_packet *head;
+		u32 sub_start = prepared;
+		u32 sub_frames = 0;
 
-		ret = next(next_ctx, &page, &page_off, &len, &dma, &premapped,
-			   &done, &done_ctx);
-		if (ret)
-			goto err_release;
-		/* premapped(dma-buf/GPU): dma 는 이미 NHI-매핑, page 없음. */
-		if (!len || len > max_raw_payload ||
-		    len > total_length - prepared ||
-		    (!premapped && (!page || page_off > PAGE_SIZE ||
-				    len > PAGE_SIZE - page_off))) {
-			if (done)
-				done(done_ctx, -EINVAL);
-			ret = -EINVAL;
-			goto err_release;
-		}
+		/* This sub-stream's lane. */
+		path = paths[sub_index++ % npaths];
+		dma_dev = tb_ring_dma_device(path->tx_ring);
 
-		last = prepared + len == total_length;
-
-		if (!premapped) {
-			dma = dma_map_page(dma_dev, page, page_off, len,
-					   DMA_TO_DEVICE);
-			if (dma_mapping_error(dma_dev, dma)) {
-				if (done)
-					done(done_ctx, -EIO);
-				ret = -EIO;
-				goto err_release;
-			}
-		}
-
-		/* unmap_dma=!premapped: dma-buf 매핑은 pin 이 소유(완료시 unmap 금지). */
-		packet = tbv_path_alloc_zcopy_packet(path, dma, len, !premapped,
-						     done, done_ctx);
-		if (!packet) {
-			if (!premapped)
-				dma_unmap_page(dma_dev, dma, len, DMA_TO_DEVICE);
-			if (done)
-				done(done_ctx, -ENOMEM);
+		hdr_buf = kzalloc(TBV_NATIVE_DATA_HDR_SIZE, GFP_KERNEL);
+		if (!hdr_buf) {
 			ret = -ENOMEM;
 			goto err_release;
 		}
-		packet->owner_ctx = meta_done_ctx ? meta_done_ctx : done_ctx;
-		packet->raw_stream_end = last;
-		list_add_tail(&packet->node, &packets);
+		/* The first header carries the completion; all name the owner. */
+		head = tbv_path_alloc_data_packet_owned(path, hdr_buf,
+						TBV_NATIVE_DATA_HDR_SIZE,
+						packet_count ? NULL : meta_done,
+						packet_count ? NULL :
+							       meta_done_ctx);
+		if (!head) {
+			kfree(hdr_buf);
+			ret = -ENOMEM;
+			goto err_release;
+		}
+		if (meta_done_ctx)
+			head->owner_ctx = meta_done_ctx;
+		head->raw_stream_start = true;
+		list_add_tail(&head->node, &packets);
 		packet_count++;
-		prepared += len;
+
+		while (prepared < total_length && sub_frames < sub_max) {
+			tbv_path_tx_done_fn done = NULL;
+			struct page *page = NULL;
+			void *done_ctx = NULL;
+			bool last;
+			bool premapped = false;
+			dma_addr_t dma = 0;
+			u32 page_off = 0;
+			u32 len = 0;
+
+			ret = next(next_ctx, dma_dev, &page, &page_off, &len,
+				   &dma, &premapped, &done, &done_ctx);
+			if (ret)
+				goto err_release;
+			/* premapped(dma-buf/GPU): dma 는 이미 NHI-매핑, page 없음. */
+			if (!len || len > max_raw_payload ||
+			    len > total_length - prepared ||
+			    (!premapped && (!page || page_off > PAGE_SIZE ||
+					    len > PAGE_SIZE - page_off))) {
+				if (done)
+					done(done_ctx, -EINVAL);
+				ret = -EINVAL;
+				goto err_release;
+			}
+
+			last = prepared + len == total_length;
+			if (striped && len < max_raw_payload && !last) {
+				atomic64_inc(&tbv_path_state(path)->data_wr_raw_short_mid);
+				pr_warn_ratelimited("native raw striped frame shorter than a page mid-message psn=%u sub_start=%u prepared=%u len=%u total=%u dev=%s premapped=%d\n",
+						    hdr->psn, sub_start, prepared, len,
+						    total_length, dev_name(dma_dev),
+						    premapped);
+			}
+
+			if (!premapped) {
+				dma = dma_map_page(dma_dev, page, page_off, len,
+						   DMA_TO_DEVICE);
+				if (dma_mapping_error(dma_dev, dma)) {
+					if (done)
+						done(done_ctx, -EIO);
+					ret = -EIO;
+					goto err_release;
+				}
+			}
+
+			/* unmap_dma=!premapped: dma-buf 매핑은 pin 이 소유(완료시 unmap 금지). */
+			packet = tbv_path_alloc_zcopy_packet(path, dma, len,
+							     !premapped, done,
+							     done_ctx);
+			if (!packet) {
+				if (!premapped)
+					dma_unmap_page(dma_dev, dma, len,
+						       DMA_TO_DEVICE);
+				if (done)
+					done(done_ctx, -ENOMEM);
+				ret = -ENOMEM;
+				goto err_release;
+			}
+			sub_frames++;
+			packet->owner_ctx = meta_done_ctx ? meta_done_ctx :
+							    done_ctx;
+			packet->raw_stream_end = last || sub_frames == sub_max;
+			list_add_tail(&packet->node, &packets);
+			packet_count++;
+			prepared += len;
+		}
+
+		stream_hdr = *hdr;
+		stream_hdr.length = prepared - sub_start;
+		stream_hdr.frag_offset = hdr->frag_offset + sub_start;
+		if (prepared == total_length)
+			stream_hdr.flags |= TBV_NATIVE_DATA_F_LAST;
+		else
+			stream_hdr.flags &= ~(TBV_NATIVE_DATA_F_LAST |
+					      TBV_NATIVE_DATA_F_SOLICITED);
+		stream_hdr.flags |= TBV_NATIVE_DATA_F_RAW_STREAM;
+		if (striped)
+			stream_hdr.flags |= TBV_NATIVE_DATA_F_RAW_STRIPED;
+		ret = tbv_native_data_build_header(hdr_buf,
+						   TBV_NATIVE_DATA_HDR_SIZE,
+						   &stream_hdr);
+		if (ret < 0)
+			goto err_release;	/* the list frees hdr_buf */
+		/* One stream keeps the whole-list credit group (as before). */
+		head->raw_group_frames = sub_max == U32_MAX ? 0 : 1 + sub_frames;
+		/*
+		 * Sub-streams go out as soon as each is built (2026-12-16): a
+		 * 20 MiB message used to spend ~400 us building all its 5,000+
+		 * packets before its first frame left. Each sub-stream is
+		 * self-contained (header + frames), so another sender's packets
+		 * between two of them are harmless.
+		 */
+		if (sub_max != U32_MAX) {
+			ret = tbv_path_enqueue_data_list(
+				path, &packets, 1 + sub_frames,
+				send_flags & TBV_PATH_SEND_DEFER);
+			if (ret)
+				goto err_release;
+			enqueued += 1 + sub_frames;
+		}
 	}
 
-	ret = tbv_path_enqueue_data_list(path, &packets, packet_count,
-					 send_flags & TBV_PATH_SEND_DEFER);
-	if (ret)
-		goto err_release;
+	if (sub_max == U32_MAX) {
+		ret = tbv_path_enqueue_data_list(path, &packets, packet_count,
+						 send_flags & TBV_PATH_SEND_DEFER);
+		if (ret)
+			goto err_release;
+	}
 	return 0;
 
 err_release:
+	/*
+	 * Part of the message is already queued: drop the rest and report
+	 * success. The WR stays queued, so its ACK timeout resends the whole
+	 * message (the receiver keeps what it already placed). Failing the WR
+	 * here would leave the peer waiting for this PSN forever.
+	 */
+	if (enqueued) {
+		tbv_path_release_packet_list(&packets, -ECANCELED);
+		return 0;
+	}
 	if (!packet_count && meta_done)
 		meta_done(meta_done_ctx, ret);
 	tbv_path_release_packet_list(&packets, ret);
@@ -2947,6 +3336,18 @@ err_meta_done:
 	if (meta_done)
 		meta_done(meta_done_ctx, ret);
 	return ret;
+}
+
+int tbv_path_send_page_stream(struct tbv_path *path,
+			      const struct tbv_native_data_header *hdr,
+			      u32 total_length, unsigned int send_flags,
+			      tbv_path_tx_done_fn meta_done,
+			      void *meta_done_ctx,
+			      tbv_path_next_page_fn next, void *next_ctx)
+{
+	return tbv_path_send_page_stream_multi(&path, 1, hdr, total_length,
+					       send_flags, meta_done,
+					       meta_done_ctx, next, next_ctx);
 }
 
 static bool tbv_path_packet_matches(const struct tbv_tx_packet *packet,
@@ -2972,6 +3373,8 @@ static void tbv_path_cancel_data_match(struct tbv_path *path,
 	u32 done_count = 0;
 	u32 done_max;
 	bool raw_stream_canceled = false;
+	bool keep_raw;
+	u32 kept = 0;
 
 	if ((!done || !done_ctx) && !owner_ctx)
 		return;
@@ -2982,18 +3385,32 @@ static void tbv_path_cancel_data_match(struct tbv_path *path,
 		return;
 
 	spin_lock_irqsave(&path->tx_lock, flags);
-	if (owner_ctx && path->tx_raw_stream_active &&
-	    path->tx_raw_stream_owner == owner_ctx) {
-		path->tx_raw_stream_active = false;
-		path->tx_raw_stream_owner = NULL;
-		path->tx_raw_stream_end_seen = false;
-		path->tx_raw_stream_inflight = 0;
-		raw_stream_canceled = true;
-	}
+	/*
+	 * 2026-12-17: the rest of a raw (sub-)stream whose header is already on
+	 * the ring is not canceled. The receiving path takes the next frames as
+	 * that stream's payload whatever they are, so dropping them made it eat
+	 * the control frames (PATH_CREDIT, ACKs) and tbe0 frames that followed:
+	 * once the eaten credit returns were missing, the path's TX stopped for
+	 * good (c85718f, 12-17 17:06, after a striped SEND failed and its QP was
+	 * flushed). Those frames go out as queued and their done callbacks run
+	 * as they complete; the stream's later sub-streams, not started, are
+	 * canceled. The receiver drops the payload of a finished or failed
+	 * message.
+	 */
+	keep_raw = owner_ctx && path->tx_raw_stream_active &&
+		   path->tx_raw_stream_owner == owner_ctx;
 	list_for_each_entry_safe(packet, tmp, &path->tx_data_queue, node) {
 		if (!tbv_path_packet_matches(packet, done, done_ctx,
 					     owner_ctx))
 			continue;
+		if (keep_raw) {
+			if (!packet->raw_stream_start) {
+				kept++;
+				continue;
+			}
+			/* The owner's next (sub-)stream: not started. */
+			keep_raw = false;
+		}
 		list_del_init(&packet->node);
 		packet->queued = false;
 			if (path->tx_data_queued)
@@ -3001,6 +3418,18 @@ static void tbv_path_cancel_data_match(struct tbv_path *path,
 			packet->owner_ctx = NULL;
 			list_add_tail(&packet->node, &cancel);
 	}
+
+	if (owner_ctx && !kept && path->tx_raw_stream_active &&
+	    path->tx_raw_stream_owner == owner_ctx) {
+		/* Nothing of it left to queue: frames on the ring keep order. */
+		path->tx_raw_stream_active = false;
+		path->tx_raw_stream_owner = NULL;
+		path->tx_raw_stream_end_seen = false;
+		path->tx_raw_stream_inflight = 0;
+		raw_stream_canceled = true;
+	}
+	if (kept)
+		atomic64_add(kept, &path->tx_raw_cancel_kept);
 
 	for (i = 0; i < path->tx_frame_count; i++) {
 		struct tbv_data_frame *f = &path->tx_frames[i];
@@ -3012,6 +3441,14 @@ static void tbv_path_cancel_data_match(struct tbv_path *path,
 			continue;
 		tbv_path_cancel_record_done(done_list, &done_count, done_max,
 					    packet);
+		/*
+		 * A frame of the kept stream still counts down the stream when it
+		 * completes (tbv_path_finish_raw_stream_if_needed matches on the
+		 * owner); without it the stream never ended and the path's TX
+		 * stopped behind it (12-17 20:11, dc5a5a6, gate=N test).
+		 */
+		if (kept && packet->raw_stream_counted)
+			packet->owner_ctx = owner_ctx;
 		f->done = NULL;
 		f->done_ctx = NULL;
 	}
@@ -3024,6 +3461,8 @@ static void tbv_path_cancel_data_match(struct tbv_path *path,
 		packet->inflight = false;
 		tbv_path_cancel_record_done(done_list, &done_count, done_max,
 					    packet);
+		if (kept && packet->raw_stream_counted)
+			packet->owner_ctx = owner_ctx;	/* as above */
 	}
 	spin_unlock_irqrestore(&path->tx_lock, flags);
 
@@ -3118,6 +3557,9 @@ void tbv_path_destroy(struct tbv_path *path, struct tb_xdomain *xd)
 	 */
 	WRITE_ONCE(path->rx_wq_stopping, true);
 	cancel_work_sync(&path->rx_wq_work);
+	/* A busy poller checks rx_wq_stopping under the lock: let it finish. */
+	mutex_lock(&path->rx_poll_lock);
+	mutex_unlock(&path->rx_poll_lock);
 	if (rings_started) {
 		if (path->rx_ring)
 			tb_ring_stop(path->rx_ring);
