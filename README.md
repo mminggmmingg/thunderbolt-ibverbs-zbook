@@ -2,12 +2,14 @@
 
 An RDMA (InfiniBand verbs) driver for USB4/Thunderbolt host-to-host links: a Linux kernel module that registers ibverbs devices on top of the Thunderbolt NHI DMA rings, plus its rdma-core userspace provider.
 
-This is a fork of [hellas-ai/thunderbolt-ibverbs](https://github.com/hellas-ai/thunderbolt-ibverbs), changed for two HP ZBook Ultra G1a (AMD Strix Halo) joined by two USB4 cables and running tensor-parallel LLM inference. It is part of [zbook-thunderbolt-RDMA](https://github.com/mminggmmingg/zbook-thunderbolt-RDMA), which holds the node configuration and the measurements.
+This is a fork of [hellas-ai/thunderbolt-ibverbs](https://github.com/hellas-ai/thunderbolt-ibverbs), changed for two HP ZBook Ultra G1a (AMD Strix Halo) joined by two USB4 cables and running tensor-parallel LLM inference. The node configuration and the full measurement logs are in a separate, private repository; the results quoted here come from it.
+
+**Related driver.** [neuhaus/donnerkeule](https://github.com/neuhaus/donnerkeule) is another fork of the same upstream, developed independently (the two trees share upstream commit `d9c099b`; this fork also carries two donnerkeule commits). Its fork [gufo-org/donnerkeule](https://github.com/gufo-org/donnerkeule) is the driver that [Gufo](https://github.com/gufo-org/gufo) tests its two-host (TP=2) pairs with. On the boards Gufo lists, use that driver. This fork targets the ZBooks on Ubuntu's 7.0 OEM kernel, and adds IP over the same rings (`tbe0`) and recovery from lost or corrupt raw-stream frames by retransmission.
 
 | | |
 |---|---|
-| Branch | `zbook-tbv-ether` (default) |
-| Version | tag `v1.0.0` = `6e35463`. `dkms.conf` and the nix derivation still say 0.3.4. |
+| Branch | `zbook-tbv-ether` (default) = `v1.0.0` + the 2026-12-16…18 work merged from `exp/tbv-1218`. This is the module installed on both ZBooks since 2026-12-18 (srcversion `D9D11613F3740165C6AB5D6`). |
+| Version | tag `v1.0.0` = `f35f6ef` (2026-12-16). `dkms.conf` and the nix derivation still say 0.3.4. |
 | Kernel module | `thunderbolt_ibverbs.ko` (GPL-2.0) |
 | Userspace provider | `usb4_rdma` for rdma-core (`userspace/usb4_rdma/`) |
 | Devices it creates | `usb4_rdma0`, `usb4_rdma1`, … (one per rail), and optionally the Ethernet device `tbe0` |
@@ -33,12 +35,15 @@ application (perftest, NCCL/RCCL, libtbvcoll, an inference engine)
 
 **Data frames.**
 - Everything on the wire is a 4096-byte ring frame. A framed message carries a 48-byte header (magic `TVD1`, opcode, flags, QPs, 24-bit PSN, length, immediate, remote address, rkey, fragment offset) and up to 4048 payload bytes.
-- A *raw page stream* sends one header-only frame and then headerless 4096-byte payload frames. This version uses it for RDMA WRITE from dma-buf (GPU) memory.
+- A *raw page stream* sends one header-only frame and then headerless 4096-byte payload frames. This version uses it for RDMA WRITE, SEND and SEND_WITH_IMM from dma-buf (GPU) memory. Large messages are cut into raw sub-streams of at most 2 MiB, up to 64 MiB per message.
 
 **Reliability.**
 - The receiver ACKs every message PSN (OK, RNR or ERROR). OK ACKs are duplicated on every live rail of the peer.
 - The sender completes work requests in PSN order. On an ACK timeout or RNR it retransmits the whole message and logs `native retransmit`.
 - Out-of-order fragments wait in a per-QP reorder buffer (1024 messages, 64 MiB).
+- Send completions are delivered in send-queue order, also when ACKs arrive on two lanes at once.
+- A lost raw-stream frame (`raw_resync`): the next frame that carries a tbv header ends the stream. A striped message is invalidated and comes again by retransmission; an in-order message fails its QP. The credits of the unusable frames are returned.
+- A frame whose RX descriptor the NHI marks CRC error or buffer overrun (`rx_drop_flagged`) is dropped and treated as lost, as above. Before this, such a full-length frame could be placed as data.
 
 **Flow control.**
 - Each path has a data-credit window from the peer's RX ring size (at most 768 frames). Credits return in batches of 32, as cumulative counts, so a lost credit frame is covered by the next one.
@@ -48,11 +53,13 @@ application (perftest, NCCL/RCCL, libtbvcoll, an inference engine)
 **Rails.**
 - A QP is bound to the peer rail with the fewest QPs.
 - With `native_fragment_striping=1`, SEND fragments are spread over all data-ready rails of the same peer.
+- dma-buf SENDs of at least `raw_stripe_min_bytes` (1 MiB) are striped as equal sub-streams over the peer's lanes. With `raw_stripe_links=Y` they also use the lanes of the other cables to the same host, which the peer names in native HELLO (wire version 2, from donnerkeule). That is off by default.
 
 **Memory registration.**
 - `ibv_reg_mr` registers host memory.
 - `ibv_reg_dmabuf_mr` registers a dma-buf (for example ROCm GPU memory) against the NHI's DMA device:
-  - Outgoing data from a dma-buf goes as an RDMA WRITE raw zero-copy stream. Other opcodes from a dma-buf return `EOPNOTSUPP`.
+  - Outgoing data from a dma-buf goes as a raw zero-copy stream (RDMA WRITE, SEND, SEND_WITH_IMM). Other opcodes from a dma-buf return `EOPNOTSUPP`.
+  - Each NHI is its own IOMMU domain, so the dma-buf is also mapped for the other NHIs at registration; a cable whose NHI has no mapping is left out of striping.
   - Incoming WRITEs to a dma-buf are copied into its kernel mapping (`dma_buf_vmap`), followed by `wmb()`.
 
 ## Supported verbs
@@ -63,7 +70,7 @@ application (perftest, NCCL/RCCL, libtbvcoll, an inference engine)
 | Opcodes | SEND, SEND_WITH_IMM, RDMA_WRITE, RDMA_WRITE_WITH_IMM, RDMA_READ (up to 128 outstanding per QP). No atomics, no invalidate, no fast-register; these return `EOPNOTSUPP`. |
 | Inline data | Not supported (`max_inline_data` = 0; `IB_SEND_INLINE` returns `EOPNOTSUPP`). |
 | SGEs | 4 per send WR, 1 per receive WR |
-| Limits | 1024 WRs per queue, 256 QPs, 256 CQs of up to 4096 CQEs, 1024 MRs, 16 MiB per message, MTU 4096 |
+| Limits | 1024 WRs per queue, 256 QPs, 256 CQs of up to 4096 CQEs, 1024 MRs, 16 MiB per message (64 MiB for dma-buf SEND/WRITE; the port still reports 16 MiB), MTU 4096 |
 | Addressing | One port; link layer Ethernet, RoCEv2 capability. The driver's own GID query returns `fe80::<node GUID>`. When `roce_netdev` names a netdev (e.g. `tbe0`), the RDMA core adds IP-based GIDs from it; the ZBook tools use GID index 1 (IPv4). |
 | Not implemented | SRQ, memory windows, multicast, `resize_cq`, `rereg_mr` |
 
@@ -132,7 +139,7 @@ Loading the module with no parameters does nothing on the wire: `bind_services` 
 profile=linux_perf bind_services=1 allocate_rings=1 start_rings=1 negotiate_native=1 enable_tunnels=1 register_verbs=1
 ```
 
-The ZBook nodes use (from the parent repo's `host/etc/thunderbolt_ibverbs.conf`):
+The ZBook nodes use (`host/etc/thunderbolt_ibverbs.conf` in the private node repository):
 
 ```
 options thunderbolt_ibverbs profile=linux_perf bind_services=1 allocate_rings=1 start_rings=1 negotiate_native=1
@@ -169,6 +176,16 @@ Defaults are in parentheses. Parameters marked *rw* can be changed at run time u
 - `ack_timeout_min_ms` (0, rw): floor for the RC ACK timeout. Verbs timeouts below it are raised.
 - `qp_timeout_ms` (5000, rw): fallback timeout for QPs without a verbs ACK timeout.
 
+**Large dma-buf messages and recovery** (all *rw*, read per post or per frame)
+- `raw_stripe_min_bytes` (1 MiB): dma-buf SENDs at least this large go over all lanes of the peer. 0 = one lane.
+- `raw_stripe_links` (N): such SENDs also use the other cables to the same host. Y was clean in our tests on 2026-12-18 but gave our inference workload no speed-up; see Known gaps.
+- `raw_stripe_links_gate` (Y): use the other cables only when nothing earlier on the QP is unacknowledged.
+- `raw_stripe_equal` (Y): equal sub-streams over all paths. N = the older split (test only).
+- `raw_resync` (Y): recover from a lost raw-stream frame (see Reliability).
+- `rx_drop_flagged` (Y): drop CRC-error / overrun-flagged RX frames as lost. Acts only while `raw_resync=Y`.
+- `busy_poll_cq` (Y): `poll_cq` on an empty CQ polls the native RX rings itself.
+- `path_select_nolock` (N): small sends and ACKs pick their path without the global state lock (test).
+
 **Completion handling and IRQs**
 - `rx_wq_poll` (−1 = 1 for native, rw): where received frames are finished.
   - 0: the stock NHI path (system `events` kworker)
@@ -193,16 +210,18 @@ Defaults are in parentheses. Parameters marked *rw* can be changed at run time u
 - debugfs, `/sys/kernel/debug/thunderbolt_ibverbs/`:
   - `summary`: profile, control mode, verbs object counts, and about 130 data-path counters (retransmits, RNR, timeouts, credit stalls, bad headers, reorder, CQ overflow).
   - `peers`: per rail — route, HopIDs, link speed/width, readiness, QP binds, TX/RX/control counters, credits, ring and polling statistics.
+- RDMA hw_counters, `/sys/class/infiniband/usb4_rdmaN/hw_counters/`: the same data-path counters, readable without root. `data_rx_desc_flag_dropped` counts CRC/overrun-flagged frames.
 - configfs, `/sys/kernel/config/thunderbolt_ibverbs/`: link metadata (backend, IPv4, GID selection) that validates the GID rules used by llama.cpp RPC and NCCL. It does not change the data path.
 - Kernel log prefix `thunderbolt_ibverbs:`. Key lines:
   - `registered … ib_device usb4_rdmaN`
   - `native retransmit …`
   - `native SEND active timeout`
+  - `native raw stream broken: …` (a lost frame, or `flagged frame dropped`), followed by a retransmit
   - `domain D lane L tx|rx ring … irq … -> cpu …`
 
 ## Changes in this fork
 
-Dated comments in the code mark the ZBook work (2026-10 to 12-15):
+Dated comments in the code mark the ZBook work (2026-10 to 12-18):
 
 | Date | Change | Why (from the code comment) |
 |---|---|---|
@@ -216,12 +235,14 @@ Dated comments in the code mark the ZBook work (2026-10 to 12-15):
 | 12-14 | `ack_timeout_min_ms` | under 4-ring saturation ACKs came 70–1100 ms late, beyond the 67 ms verbs timeout, causing spurious retransmits |
 | 12-14 | tbv over ether (`tbe0`) | IP over `thunderbolt_net` needed its own NHI ring |
 | 12-15 | `native_rx_ring_size`, cumulative PATH_CREDIT | RX rings dropped frames under 4-ring saturation and credits leaked |
-
-More work is on branches that are not in this version. For example, `exp/dmabuf-send-1216` adds dma-buf SEND as raw streams, sub-streams for large messages, 64 MiB dma-buf messages and lane striping for large dma-buf SENDs.
+| 12-16 | dma-buf SEND/SEND_IMM as raw streams, 2 MiB sub-streams, 64 MiB messages, lane striping, `busy_poll_cq` | a TP=2 engine exchanges activations from GPU memory with SEND |
+| 12-17 | Send completions in send-queue order | two CPUs draining ACKs could push CQEs out of order; Gufo's TP exchange stopped on it |
+| 12-17 | Two-cable striping (`raw_stripe_links`), HELLO v2 and per-host link identity (two commits from donnerkeule) | one QP used one cable |
+| 12-18 | `raw_resync`, `rx_drop_flagged`, `data_rx_desc_flag_dropped`, hw_counters | under GPU load with both cables, the NHI flagged full-length RX frames as CRC error; they were placed as data and changed one model output |
 
 ## Measured on the ZBooks
 
-From the parent repo's report `tbthroughput/REPORT_20261214_F.md` (2026-12-14/15, this configuration):
+From the node repository's report `tbthroughput/REPORT_20261214_F.md` (2026-12-14/15, v1.0.0 configuration):
 
 | Test | Result |
 |---|---|
@@ -231,8 +252,20 @@ From the parent repo's report `tbthroughput/REPORT_20261214_F.md` (2026-12-14/15
 | `tbe0` TCP, one flow | 30.8 Gb/s, 0 retransmits |
 | 3 h stress (RDMA + TCP + integrity checks) | 0 retransmits, 0 errors, all integrity checks passed |
 
+This version (2026-12-18), with Gufo's `distributed_tp_exchange_bench` on `usb4_rdma5`, `raw_stripe_links=Y`, two default runs each. Gufo's documented numbers for its own pair are 21 µs at 10 KiB and 6.8 GB/s bulk, so this fork is behind on both.
+
+| Test | Result |
+|---|---|
+| Exchange p50, 10 KiB / 1 MiB / 4 MiB / 16 MiB | 26.4–27.9 µs / 197–212 µs / 759–785 µs / 4.12–4.67 ms |
+| Bulk device-to-device, 512 MiB | 3.36–3.99 GB/s per direction |
+| DeepSeek V4.1 Flash on Gufo TP=2, 432-prompt eval | identical outputs to the run before the fix; 11 flagged frames dropped and retransmitted; no restart |
+
 ## Known gaps
 
+- Three 48 MiB SENDs in flight at once can fill the 64 MiB reorder buffer: `reorder store failed`, then a QP error. Seen once in about 21 test-suite runs.
+- WRITE_WITH_IMM receive completions report `byte_len` 0. The same bug is open in donnerkeule ([neuhaus/donnerkeule#5](https://github.com/neuhaus/donnerkeule/pull/5)).
+- CRC-flagged frames appeared only on one NHI (`c5:00.5`) under GPU load with both cables in use. The cause is unknown.
+- With `raw_stripe_links=Y`, 512 MiB bulk is about half of donnerkeule's figure, and our inference prefill did not get faster.
 - The provider's GUID-based device match never fires for real peers, because the kernel adds the peer ID to the GUID. Matching by name (`usb4_rdma*`) does the work.
 - HELLO advertises UC, RC and multi-rail capability bits that the receiver does not read.
 - `rx_supp_poll`'s description says "auto = native only", but the code treats auto as off.
