@@ -13,6 +13,7 @@ Usage:
 
 Examples:
   tools/ci/distro-build.sh debian:sid
+  tools/ci/distro-build.sh ubuntu:26.04
   tools/ci/distro-build.sh fedora:rawhide
   tools/ci/distro-build.sh archlinux:latest
   DOCKER=podman tools/ci/distro-build.sh debian:sid
@@ -43,10 +44,14 @@ fi
 
 install_deps() {
 	if command -v apt-get >/dev/null 2>&1; then
+		local headers=linux-headers-amd64
+		if grep -qx 'ID=ubuntu' /etc/os-release; then
+			headers=linux-headers-generic
+		fi
 		apt-get update -qq
 		DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
 			bash build-essential ca-certificates dkms file gcc git kmod \
-			linux-headers-amd64 make tar xz-utils
+			"$headers" make tar xz-utils
 	elif command -v dnf >/dev/null 2>&1; then
 		dnf install -y -q --setopt=install_weak_deps=False \
 			bash ca-certificates diffutils dkms file findutils gcc git \

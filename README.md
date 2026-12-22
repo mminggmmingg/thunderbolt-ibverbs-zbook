@@ -8,8 +8,8 @@ This is a fork of [hellas-ai/thunderbolt-ibverbs](https://github.com/hellas-ai/t
 
 | | |
 |---|---|
-| Branch | `zbook-tbv-ether` (default) = `v1.0.0` + the 2026-12-16…18 work merged from `exp/tbv-1218`. This is the module installed on both ZBooks since 2026-12-18 (srcversion `D9D11613F3740165C6AB5D6`). |
-| Version | tag `v1.0.0` = `f35f6ef` (2026-12-16). `dkms.conf` and the nix derivation still say 0.3.4. |
+| Branch | `zbook-tbv-ether` (default). Both ZBooks have run its `a093166` since 2026-12-18 (srcversion `D9D11613F3740165C6AB5D6`), a build from before the module carried a version. |
+| Version | `PACKAGE_VERSION` in `dkms.conf`, raised automatically ([Versions](#versions)). `modinfo -F version thunderbolt_ibverbs` shows the installed one. |
 | Kernel module | `thunderbolt_ibverbs.ko` (GPL-2.0) |
 | Userspace provider | `usb4_rdma` for rdma-core (`userspace/usb4_rdma/`) |
 | Devices it creates | `usb4_rdma0`, `usb4_rdma1`, … (one per rail), and optionally the Ethernet device `tbe0` |
@@ -130,6 +130,16 @@ Userspace provider:
 - The provider builds inside rdma-core (`rdma_provider(usb4_rdma …)` in `userspace/usb4_rdma/CMakeLists.txt`).
 - It installs `libusb4_rdma-rdmav*.so` into the libibverbs directory and `usb4_rdma.driver` into `/etc/libibverbs.d/`.
 - `packaging/rdma-core-patches/` adds it to an rdma-core tree. Note that patch 0001 there is older than `userspace/usb4_rdma/`: it lacks the shared-page `poll_cq` fast path.
+
+## Versions
+
+`.github/workflows/version.yml` numbers the default branch. After a push it builds the module and its DKMS package against Ubuntu 26.04's kernel headers and runs the smoke tests. If they pass and something that ships changed (`kernel/`, `proto/`, `userspace/usb4_rdma/`, `packaging/`, `Makefile`, `dkms.conf`), it commits the new version to `dkms.conf`, tags it and publishes a GitHub release.
+
+- The patch number goes up by default. A `Release: minor` or `Release: major` line among the trailers of any commit since the last tag raises that number instead.
+- Documentation and benchmark changes do not make a version.
+- After a release the branch has one more commit, so pull before the next push.
+- CI has no USB4 link. A version number says that the module builds, not that it ran on hardware.
+- Nothing is installed on a machine automatically.
 
 ## Configuration
 

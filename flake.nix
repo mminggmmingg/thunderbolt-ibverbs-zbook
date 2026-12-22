@@ -63,7 +63,7 @@
         pkgs:
         pkgs.stdenv.mkDerivation {
           pname = "thunderbolt-ibverbs-script-syntax";
-          version = "0.3.4";
+          version = import ./nix/version.nix;
           src = ./.;
 
           nativeBuildInputs = [
@@ -83,6 +83,8 @@
               tools/ci/distro-install.sh \
               tools/ci/distro-package-rdma.sh \
               tools/ci/distro-package.sh \
+              tools/ci/release-smoke.sh \
+              tools/ci/release.sh \
               tools/ci/vm-guest-smoke.sh \
               tools/ci/vm-smoke.sh \
               userspace/bench/tbv_vllm_smoke.sh
@@ -123,7 +125,7 @@
         in
         pkgs.stdenv.mkDerivation {
           pname = "thunderbolt-portable-kernel-patches-apply-check";
-          version = "0.3.4";
+          version = import ./nix/version.nix;
           src = kernel.src;
 
           nativeBuildInputs = [ pkgs.git ];
@@ -157,7 +159,7 @@
         pkgs:
         pkgs.stdenv.mkDerivation {
           pname = "thunderbolt-ibverbs-proto-smoke";
-          version = "0.3.4";
+          version = import ./nix/version.nix;
           src = ./.;
 
           dontConfigure = true;
@@ -263,7 +265,7 @@
         pkgs:
         pkgs.stdenv.mkDerivation {
           pname = "thunderbolt-ibverbs-verbs-smoke-build";
-          version = "0.3.4";
+          version = import ./nix/version.nix;
           src = ./.;
 
           nativeBuildInputs = [ pkgs.pkg-config ];
