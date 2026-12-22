@@ -10470,6 +10470,18 @@ static struct ib_mr *tbv_reg_user_mr(struct ib_pd *pd, u64 start, u64 length,
  *    here, then wmb() before the CQE. Without a vmap, RX returns -EOPNOTSUPP.
  */
 /*
+ * The device that maps DMA for an NHI's rings. struct tb_nhi names it
+ * differently between kernels (pdev in Ubuntu's generic 7.0, dev in its OEM
+ * 7.0), and tb_ring_dma_device() reads nothing but the ring's nhi.
+ */
+static struct device *tbv_nhi_dma_device(struct tb_nhi *nhi)
+{
+	struct tb_ring ring = { .nhi = nhi };
+
+	return tb_ring_dma_device(&ring);
+}
+
+/*
  * Attaches and maps a dma-buf MR's range for the NHIs of the other native
  * links too (2026-12-17), so a SEND striped over every link to the peer host
  * (raw_stripe_links) posts addresses mapped for each path's NHI: each NHI is
@@ -10492,13 +10504,11 @@ static void tbv_mr_map_dmabuf_other_nhis(struct tbv_mr *mr, struct ib_pd *pd,
 	list_for_each_entry(peer, &state->peers, node) {
 		struct device *dev;
 
-		/* tb_ring_dma_device() of this link's rings. */
 		if (peer->backend != TBV_BACKEND_NATIVE || !peer->xd ||
-		    !peer->xd->tb || !peer->xd->tb->nhi ||
-		    !peer->xd->tb->nhi->dev)
+		    !peer->xd->tb || !peer->xd->tb->nhi)
 			continue;
-		dev = peer->xd->tb->nhi->dev;
-		if (dev == primary)
+		dev = tbv_nhi_dma_device(peer->xd->tb->nhi);
+		if (!dev || dev == primary)
 			continue;
 		for (i = 0; i < ndevs && devs[i] != dev; i++)
 			;

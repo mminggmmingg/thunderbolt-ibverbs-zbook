@@ -11,7 +11,7 @@ let
 in
 stdenv.mkDerivation {
   pname = "thunderbolt-ibverbs";
-  version = "0.3.4";
+  version = import ./version.nix;
 
   src = lib.cleanSourceWith {
     src = root;
@@ -20,6 +20,7 @@ stdenv.mkDerivation {
         rel = lib.removePrefix rootPrefix (toString path);
       in
         rel == "Makefile"
+        || rel == "dkms.conf"
         || rel == "kernel"
         || lib.hasPrefix "kernel/" rel
         || rel == "proto"

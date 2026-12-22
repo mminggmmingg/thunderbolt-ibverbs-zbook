@@ -1,0 +1,76 @@
+name: version
+
+# A push to the default branch that changes the module, the provider or the
+# packaging becomes the next version: dkms.conf, a tag and a GitHub release.
+# tools/ci/release.sh holds the rules.
+
+on:
+  push:
+    branches: [zbook-tbv-ether]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      level:
+        description: 'Release now, even if nothing changed, with this level.'
+        required: true
+        default: patch
+        type: choice
+        options: [patch, minor, major]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: version-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Version rules
+        run: bash tools/ci/release-smoke.sh
+
+      # The ZBooks run Ubuntu 26.04, so this is their kernel series.
+      - name: Module, DKMS and protocol smoke tests
+        run: bash tools/ci/distro-build.sh ubuntu:26.04
+
+  release:
+    name: release
+    needs: check
+    if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/zbook-tbv-ether' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Tag the next version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LEVEL: ${{ inputs.level }}
+        run: |
+          next="$(tools/ci/release.sh next $LEVEL)"
+          if [ -z "$next" ]; then
+            echo "Nothing that ships changed since the last version."
+            exit 0
+          fi
+          git fetch -q origin "$GITHUB_REF_NAME"
+          if [ "$(git rev-parse FETCH_HEAD)" != "$GITHUB_SHA" ]; then
+            echo "The branch has newer commits. Their run releases them."
+            exit 0
+          fi
+          tools/ci/release.sh notes > "$RUNNER_TEMP/notes.md"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          tools/ci/release.sh commit "$next"
+          git push --atomic origin "HEAD:$GITHUB_REF_NAME" "refs/tags/v$next"
+          gh release create "v$next" --verify-tag --latest \
+            --title "v$next" --notes-file "$RUNNER_TEMP/notes.md"

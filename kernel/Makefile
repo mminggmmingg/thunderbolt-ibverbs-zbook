@@ -11,6 +11,12 @@ thunderbolt_ibverbs-y := main.o profile.o backend.o configfs.o core.o debugfs.o 
 
 ccflags-y := -Wall -Wextra -Wno-unused-parameter -I$(src) -I$(src)/..
 
+# modinfo and /sys/module/thunderbolt_ibverbs/version show the DKMS version.
+tbv-version := $(shell sed -n 's/^PACKAGE_VERSION="\(.*\)"/\1/p' $(src)/../dkms.conf 2>/dev/null)
+ifneq ($(tbv-version),)
+CFLAGS_main.o += -DTBV_VERSION=\"$(tbv-version)\"
+endif
+
 # Thunderbolt dropped the probe ID argument in Linux 7.3. Probe the actual
 # headers, including distro backports, instead of assuming a version boundary.
 ifneq ($(KERNELRELEASE),)
